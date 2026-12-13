@@ -45,27 +45,41 @@
 interface
 
 uses
-  System.SysUtils, uGGUFModel,  uMMAPReader;
+  System.SysUtils, uGGUFModel,  uMMAPReader, uGGMLConstants, uFpScaleMeta, uAppConfig;
 
 type
   /// Backend de lecture reellement ouvert par TTensorReader
-  TBackendFile = (btNone, btMmap, btStream);
+  TBackendFile = (btNone, btMmap, btStream, btMem);
 
-  // --------------------------------------------------------------------------
-  // TTensorReader : lecteur d'UN tenseur, avec cache de super-bloc et choix
-  // automatique du backend (mmap si fichier <= cap, stream sinon).
-  // --------------------------------------------------------------------------
+  { Politique d'ouverture imposee par l'appelant (CreateEx.AForce).
+    btMmap/btStream ici sont STRICTS : pas de bascule automatique vers l'autre
+    backend en cas d'echec ou de depassement du cap. Seul obAuto applique
+    GReaderMode (et son fallback doux). }
+  TOpenBackend = (
+    obAuto,     // GReaderMode : mmap si taille <= cap, sinon stream (comportement TBackendFile)
+    obMmap,     // mmap EXIGE. Echec creation vue => FOk=False (l'appelant voit Backend=btNone)
+    obStream);  // stream CreateFile+SEQ_SCAN EXIGE (aucune tentative mmap, aucun cap)
+
+  { TTensorReader : lecteur d'UN tenseur, avec cache de super-bloc et choix
+    automatique du backend (mmap si fichier <= cap, stream sinon).}
   TTensorReader = class
   private
     // --- Source / backend -------------------------------------------------
     FFS: TMMAPReader;        // backend btMmap   : projection complete
     FStream: THandle;        // backend btStream : handle CreateFile + SEQ_SCAN
+    FMem: TBytes;            // backend btMem : donnees porteues par le tenseur
     FStreamSize: Int64;      // taille du fichier (les deux backends)
+    FStreamPos: Int64;
     FBase: Int64;            // offset des donnees du tenseur dans le fichier
                              //  (0 pour un dump transpose, sinon TensorDataFilePos + SourceOffset)
 
     // --- Types et blocs ---------------------------------------------------
-    FTypeOrg, FTypeTgt: Integer;     // type reellement lu / type simule cible
+    FTypeOrg, FTypeTgt: Integer;     // type réellement lu / type simulé cible
+    // Type GGML brut des octets payload.
+    // Exemple :
+    //   GGML_TYPE_NVFP4_ST -> GGML_TYPE_I8
+    //   GGML_TYPE_FP8_ST   -> GGML_TYPE_F8_E4M3
+    FRawType: Integer;
     FSrcE, FSrcBy: Int64;            // QK et taille de bloc SOURCE (elements, octets)
     FDstE, FDstBy: Int64;            // QK et taille de bloc DESTINATION (si simule)
     FL: Int64;                       // PPC = LCM(FSrcE, FDstE) : bloc commun minimal
@@ -77,9 +91,8 @@ type
     FUseDLL: Boolean;                // route par ggml-base.dll si disponible
     FUseImpl, FRmseType: Integer;    // profil de quantisation / type de RMSE
 
-    // --- Mise a l'echelle NVFP4 -------------------------------------------
-    FApplyScale: Boolean;            // True seulement si TypeTgt = NVFP4
-    FOutScale: Single;               // facteur applique UNE fois par bloc
+    FRaw: Boolean;                   // True = on ne dequantifie PAS : on prête FSrcBuf + FSTScalesBlkBuf bruts
+    FNoSim: Boolean;                 // True = pas de simulation Quant/ReDequant (dequant 'pur' de la vue)
 
     // --- Cache de bloc ----------------------------------------------------
     FBlk: Int64;                     // index du bloc en cache (-1 = aucun)
@@ -87,26 +100,61 @@ type
     FValidElem: Int64;               // elements valides dans FF32 (fin de fichier)
 
     // --- Etat / erreurs ---------------------------------------------------
-    //FErr: string;                    // message lisible si Ok = False
     FOk: Boolean;                    // lecteur utilisable (jamais d'exception)
 
     // --- Buffers ----------------------------------------------------------
-    FSrcBuf, FSimBuf: TBytes;        // octets lus / octets quantifies
+    FSrcBuf, FSimBuf : TBytes;       // octets lus / octets quantifies
     FF32: array of Single;           // valeurs dequantisees (+ scale applique)
+    FSTScalesBlkBuf: TBytes;         // echelles du bloc courant : (FMaxBE div 16)
+
+    // Mise a l'echelle  ------------------------------------------------
+    FOutScale: Single;               // facteur applique UNE fois par bloc
+
+    FSTScalesFHandle: THandle;  // ex FScaleStream : fichier scales
+    STScalesBlkBaseOffs: Int64;
+
+    OuterScalesValues: TArrayOfSingle; // outer par expert (svFP4NV seulement)
+    OuterFromSource: Boolean;
+    FElemsPerExp: Int64;        // VALEURS par expert (millions) ; PAS FViewBlock !
+
+    FCurT :   TGGUFTensorInfo;
 
     /// Charge (ou retrouve en cache) le bloc contenant ABlk
     function LoadBlock(ABlk: Int64): Boolean;
     /// Lit Count octets a ASrcOff dans ABuf selon le backend ouvert
     function ReadAtOff(ASrcOff: Int64; ABuf: PByte; ACount: Int64): Boolean;
+
     /// Taille totale du fichier courant (les deux backends)
     function TotalSize: Int64;
     /// Libere tous les handles / buffers (appele par Destroy et en cas d'erreur)
     procedure FreeAll;
     function GetBackend: TBackendFile;
+    procedure ApplyExpertScale(ABase , nElem: Int64);
+    procedure ApplyExpertScaleDiv(ABase ,nElem: Int64);
+    procedure SyncOuterScales;
   public
 
-    constructor Create(T: TGGUFTensorInfo);
+    constructor Create(T: TGGUFTensorInfo); overload;
+    //constructor CreateEx(T: TGGUFTensorInfo; ARaw, ANoSim: Boolean); overload;
+    constructor CreateEx(T: TGGUFTensorInfo; ARaw: boolean; ANoSim: boolean; AForce: TOpenBackend = obAuto); overload;
+
     destructor Destroy; override;
+
+    // --- Exposition pour uGGUFWriter (conversion vue -> GGUF) ---
+    // Le reader reste la SOURCE UNIQUE : il ouvre payload + scales de bloc + backend.
+    // Le writer ne fait que lire les tampons du bloc courant via ReadAt.
+    property Valid: Int64 read FValidElem;            // elements valides du bloc courant
+    property SrcQK: Int64 read FSrcE;                 // elements par bloc SOURCE
+    property SrcBS: Int64 read FSrcBy;                // octets par bloc SOURCE
+    property RawMode: Boolean read FRaw;
+    function RawPayload: PByte;  inline;              // @FSrcBuf[0] du bloc courant
+    function RawScales:  PByte;  inline;              // @FSTScalesBlkBuf[0] du bloc courant
+    function F32Data:    System.PSingle; inline;             // @FF32[0] du bloc courant (NoSim: vue*scale*outer)
+    /// octets payload valides du bloc courant (pour repack exact)
+    function RawBytesValid: Int64;
+    /// octets de scales valides du bloc courant (1 octet / bloc source)
+    function RawScalesValid: Int64;
+
 
     /// True si le lecteur est pret (format supporte + fichier ouvert + buffers)
     function Ok: Boolean;
@@ -122,9 +170,8 @@ type
     property UseImpl: Integer read FUseImpl;
     property RmseType: Integer read FRmseType;
 
-    /// Echelle appliquee uniquement si TypeTgt = NVFP4 (sinon 1.0).
     /// La multiplication est faite par bloc (LoadBlock), PAS par element.
-    procedure SetOutScale(AScale: Double);
+    procedure SetOutScale(AOutScale: Double);
 
     /// Charge le bloc contenant AIdx ; False = plus aucune donnee dispo (EOF/erreur)
     function ReadAt(AIdx: Int64): Boolean;
@@ -211,6 +258,8 @@ InitMmapCapBytes, ou plafond impose par l'UI. Ne pas appeler GlobalMemoryStatusE
 ici (coût système par ouverture de lecteur). }
 function RecommendedMmapCapBytes: Int64;
 
+function ReadAtHandle(h: THandle; off: Int64; buf: PByte; cnt: Int64): Boolean;
+
 const
   CMAX_PLOT_POINTS = 1 shl 20;    // 1 M points/série (16 Mo) : cap de rendu,
                                   // au-dela = inutile a l'ecran et gaspilleux
@@ -251,7 +300,8 @@ implementation
 
 uses
   Winapi.Windows,        // CreateFile / ReadFile / SetFilePointerEx / MEMORYSTATUSEX
-  uGGMLTypes, uGGMLConstants, uGgmlQuants, uLangManager, uMath, uLog, uStrUtils;
+  uGGMLTypes, uGgmlQuants, uLangManager, uMath, uLog, uStrUtils ,
+  uGgmlQuantsNVFP4, uGgmlQuantsMXFP4, uGgmlQuantsFP8_E4M3;
 
 
 procedure InitMmapCapBytes;
@@ -278,22 +328,38 @@ begin
     GMmapCapBytes := AMmapCapMb shl 20
   else
     GMmapCapBytes := 0;                          // 0 = « recalcule depuis la RAM »
-  LogI('[IO] reader=%s cap=%s', [ReaderModeToStr(GReaderMode),
-    FormatBytes2f(RecommendedMmapCapBytes)]);
+  LogI('[IO] reader=%s cap=%s', [ReaderModeToStr(GReaderMode), FormatBytes2f(RecommendedMmapCapBytes)]);
 end;
 
 function ReaderModeFromInt(V: Integer): TIOSourceMode;
 begin
-  case V of 1: Result := ioMmap; 2: Result := ioStream;
-  else Result := ioAuto; end;
+  case V of
+    1:
+      Result := ioMmap;
+    2:
+      Result := ioStream;
+  else
+    Result := ioAuto;
+  end;
 end;
+
 function ReaderModeToInt(M: TIOSourceMode): Integer;
-begin Result := Integer(M); end;
+begin
+  Result := Integer(M);
+end;
+
 function ReaderModeToStr(M: TIOSourceMode): string;
 begin
-  case M of ioMmap: Result := 'mmap'; ioStream: Result := 'stream';
-  else Result := 'auto'; end;
+  case M of
+    ioMmap:
+      Result := 'mmap';
+    ioStream:
+      Result := 'stream';
+  else
+    Result := 'auto';
+  end;
 end;
+
 
 // Taille reelle du fichier ; High(Int64) si illisible => jamais de mmap.
 function ProbeFileSize(const APath: string): Int64;
@@ -318,6 +384,7 @@ end;
 // Petit helper interne : backend courant (pour la propriete publique)
 function TTensorReader.GetBackend: TBackendFile;
 begin
+  if FMem <> nil then Exit(btMem);
   if FFS <> nil then
     Exit(btMmap);
   if (FStream <> 0) and (FStream <> INVALID_HANDLE_VALUE) then
@@ -325,10 +392,56 @@ begin
   Result := btNone;
 end;
 
+procedure TTensorReader.ApplyExpertScale(ABase , nElem: Int64);
+begin
+  ApplyExpertScaleArr(@FF32[0], nElem, ABase, OuterScalesValues, FElemsPerExp, False);
+end;
+
+procedure TTensorReader.ApplyExpertScaleDiv(ABase , nElem: Int64);
+begin
+  ApplyExpertScaleArr(@FF32[0], nElem, ABase, OuterScalesValues, FElemsPerExp, True);
+end;
+
+procedure TTensorReader.SyncOuterScales;
+var n: Integer;
+begin
+  if (FCurT = nil) then
+    Exit;
+
+  n := Length(FCurT.OuterScalesValues);
+  if (not cfg.NVFP4WriteOuterScale) and (not FCurT.OuterFromSource) and (n > 0) then
+  begin
+    SetLength(FCurT.OuterScalesValues, 0);
+    FCurT.OuterScalesValid := False;
+  end;
+
+  if n = Length(OuterScalesValues) then
+    Exit;  // déjà synchro
+  OuterScalesValues := FCurT.OuterScalesValues;
+  OuterFromSource :=  FCurT.OuterFromSource;
+  if n = 0 then
+  begin
+    FElemsPerExp := 0;
+    Exit;
+  end;
+  FElemsPerExp := FCurT.TotElems div n;
+  if (FElemsPerExp <= 0) or ((FCurT.TotElems mod n) <> 0) then
+  begin
+    LogW('[IO] %s : OuterScaleVals incohérent | TotElems=%d | nScales=%d', [string(FCurT.Name), FCurT.TotElems, n]);
+    OuterScalesValues := nil;
+    OuterFromSource := False;
+    FElemsPerExp := 0;
+  end;
+end;
+
+
+
 // Libere tous les ressources (handles + buffers). Appelle aussi en cas d'erreur
 // de construction pour laisser l'objet propre et non destructeur.
 procedure TTensorReader.FreeAll;
 begin
+  if FMem <> nil then
+    FMem := nil;
   if FFS <> nil then
   begin
     FFS.Free;
@@ -336,24 +449,48 @@ begin
   end;
   if (FStream <> 0) and (FStream <> INVALID_HANDLE_VALUE) then
     CloseHandle(FStream);
+
   FStream := 0;
   FStreamSize := 0;
   SetLength(FSrcBuf, 0);
   SetLength(FSimBuf, 0);
   SetLength(FF32, 0);
+
+  if (FSTScalesFHandle <> 0) and (FSTScalesFHandle <> INVALID_HANDLE_VALUE) then
+    CloseHandle(FSTScalesFHandle);
+  FSTScalesFHandle := 0;
+  SetLength(FSTScalesBlkBuf, 0);
+  FStreamPos := -1;
 end;
 
 constructor TTensorReader.Create(T: TGGUFTensorInfo);
+begin
+  CreateEx(T, False, False);
+end;
+
+// Taille par GetFileAttributesEx : pas de CreateFile (moins cher qu'une
+// ouverture de sonde), renvoie -1 si illisible => jamais de mmap.
+function GetFileSizeFast(const APath: string): Int64;
+var
+  fatr: TWin32FileAttributeData;
+begin
+  Result := -1;
+  if not GetFileAttributesEx(PChar(APath), GetFileExInfoStandard, @fatr) then
+    Exit;
+  Result := (Int64(fatr.nFileSizeHigh) shl 32) or fatr.nFileSizeLow;
+end;
+
+constructor TTensorReader.CreateEx(T: TGGUFTensorInfo; ARaw : boolean; ANoSim : boolean; AForce: TOpenBackend = obAuto);
 var
   path, pathT: string;
   fsize: Int64;
   useMmap: Boolean;
-  L: Int64;
+  PPC, stBlkEle: Int64;
   FileHandle: THandle;
   FileSizeEx: TLargeInteger;
 begin
   inherited Create;
-  // --- Etat initial : cache vide, pas de scale, pas d'erreur ----------------
+  FCurT := T;
   FBlk := -1;
   FBlkBase := -1;
   FValidElem := 0;
@@ -362,92 +499,85 @@ begin
   FFS := nil;
   FStream := 0;
   FStreamSize := 0;
+  FSTScalesFHandle := 0;
+  STScalesBlkBaseOffs := 0;
+  FElemsPerExp := 0;
+  FRaw := ARaw;
+  FNoSim := ANoSim;
 
   if T = nil then
   begin
-    if LogIsOn(lvError) then
-      LogE(mLang.gMsg('FVT.ReaderNoTensor')); // 'tensor absent'
+    if LogIsOn(lvError) then LogE(mLang.gMsg('FVT.ReaderNoTensor'));
     Exit;
   end;
 
-  // --- Types reel et cible (la simulation remplace-t-elle le type ?) -------
   FTypeOrg := Integer(T.TensorTypeOrg);
-  FDoSim := T.IsConverted;
+  // Type physique des octets.
+  // Pour les vues Safetensors, TensorTypeOrg peut être un type logique
+  // NVFP4_ST / MXFP4_ST / FP8_ST.
+  // Le DeQuant générique doit utiliser le type brut, pas le type logique.
+  if T.TensorTypeST > 0 then
+    FRawType := T.TensorTypeST
+  else
+    FRawType := FTypeOrg;
+
+  // 'NoSim' force la simulation off :
+  //     (le writer veut le F32 reel de la vue, pas une requant simulee en interne)
+  FDoSim := T.IsConverted and (not FNoSim);
   if FDoSim then
     FTypeTgt := Integer(T.TensorType)
   else
     FTypeTgt := FTypeOrg;
+
   FUseImpl := T.UseImpl;
   FRmseType := T.RmseType;
-  FUseDLL := (FUseImpl = 0) or (FUseImpl = 2); // route DLL Ref / Impl optimisee
+  FUseDLL := (FUseImpl = 0) or (FUseImpl = 2);
 
-  // --- Blocs SOURCE : QK + octets (les scalaires ont QK = 1) ---------------
-  if GGML_TypeIsQuant(FTypeOrg) then
+  // ouverture du fichier d'echelle de BLOC
+  if (GGML_IsSTType(FTypeOrg)) and (T.STScalesBlkFileName <> '') and
+     not (T.IsMemData and (Length(T.FMemData) > 0)) then
   begin
-    FSrcE := GGML_BlockElems(FTypeOrg);
-    FSrcBy := GGML_BlockBytes(FTypeOrg);
-  end
-  else
-  begin
-    FSrcE := 1; // scalaire : pas d'aliasing de bloc
-    FSrcBy := GGML_BlockBytes(FTypeOrg);
-  end;
-
-  // --- Blocs DESTINATION : seulement si simulation --------------------------
-  if FDoSim then
-  begin
-    if GGML_TypeIsQuant(FTypeTgt) then
-    begin
-      FDstE := GGML_BlockElems(FTypeTgt);
-      FDstBy := GGML_BlockBytes(FTypeTgt);
-    end
+    FSTScalesFHandle := CreateFile(PChar(T.STScalesBlkFileName), GENERIC_READ, FILE_SHARE_READ, nil,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL or FILE_FLAG_SEQUENTIAL_SCAN, 0);
+    if FSTScalesFHandle = INVALID_HANDLE_VALUE then
+      FSTScalesFHandle := 0
     else
-    begin
-      FDstE := 1;
-      FDstBy := GGML_BlockBytes(FTypeTgt);
-    end;
-  end
-  else
-  begin
-    FDstE := 1;
-    FDstBy := 0; // pas de buffer destination
+      STScalesBlkBaseOffs := T.STScalesBlkBaseOffs;
   end;
+
+  GGML_ComputeSimBlocks(FTypeOrg, FTypeTgt, FDoSim, FSrcE, FSrcBy, FDstE, FDstBy, PPC);
 
   if (FSrcE <= 0) or (FDstE <= 0) or (FSrcBy <= 0) then
   begin
     if LogIsOn(lvError) then
       LogE('format non supporte (%s)', [GGMLTypeToStr(FTypeOrg)]);
+    FreeAll;
     Exit;
   end;
 
-  // --- PPC = LCM des deux QK : plus petit bloc lu d'un coup correct ---------
-  L := Lcm64(FSrcE, FDstE);
-  if L <= 0 then
+  // PPC = LCM des deux QK : plus petit bloc lu d'un coup
+  // PPC / FMaxBE
+  if PPC <= 0 then
   begin
     if LogIsOn(lvError) then
-      LogE(mLang.gMsg('FVT.ReaderBadPPC')); // 'PPC de blocs invalide'
+      LogE(mLang.gMsg('FVT.ReaderBadPPC'));
     Exit;
   end;
-  FL := L;
-
-  // MaxBE initial = PPC (plus de gonflage automatique a 256 qui sur-lisait
-  // 8x les types 32 elements en LOD).  On arrondit au-dessus du PPC si PPC <
-  // CLOD_CHUNK_MIN (ex. scalaires) pour limiter le nombre de LoadBlock.
-  FMaxBE := L;
+  FL := PPC;
+  FMaxBE := PPC;
   if FMaxBE < CREAD_CHUNK_ELEMS then
-    FMaxBE := ((CREAD_CHUNK_ELEMS + L - 1) div L) * L;   // multiple du PPC
+    FMaxBE := ((CREAD_CHUNK_ELEMS + PPC - 1) div PPC) * PPC;
   if FMaxBE < CLOD_CHUNK_MIN then
-    FMaxBE := ((CLOD_CHUNK_MIN + L - 1) div L) * L;
-
+    FMaxBE := ((CLOD_CHUNK_MIN + PPC - 1) div PPC) * PPC;
   if FMaxBE > CMAXBE_HARD_CAP then
-    FMaxBE := (CMAXBE_HARD_CAP div L) * L;
+    FMaxBE := (CMAXBE_HARD_CAP div PPC) * PPC;
   if FMaxBE <= 0 then
   begin
     LogE(mLang.gMsg('FVT.ReaderBadPPC'));
     Exit;
   end;
 
-  // --- Buffers proportionnels au super-bloc (memoire BORNEE par bloc) ------
+  // --- Buffers ---
   FSrcChunk := (FMaxBE div FSrcE) * FSrcBy;
   FDstChunk := (FMaxBE div FDstE) * FDstBy;
   SetLength(FSrcBuf, FSrcChunk);
@@ -455,29 +585,55 @@ begin
   if FDoSim then
     SetLength(FSimBuf, FDstChunk);
 
-  FApplyScale := (FTypeTgt = GGML_TYPE_NVFP4);
+  stBlkEle := 0;
+  if FSTScalesFHandle <> 0 then
+     stBlkEle := GGML_BlockElems(FTypeOrg);
 
-  // --- Choix du fichier (transpose si disponible) + backend -----------------
-  pathT := '';
-  if T.IsTransposed then
-    pathT := T.TransposFile;
-  if (pathT <> '') and FileExists(pathT) then
+  if stBlkEle > 0 then
+    SetLength(FSTScalesBlkBuf, (FMaxBE + stBlkEle - 1) div stBlkEle);
+
+  // OUTER par expert
+  SyncOuterScales;
+
+  // fichier (transpose) + backend
+  // --- memoire portee : prime toujours sur un forçage fichier ---
+  if T.IsMemData and (Length(T.FMemData) > 0) then
   begin
-    path := pathT;
-    FBase := 0; // dump transpose = fichier brut
-  end
-  else
-  begin
-    path := T.SourceFile;
-    FBase := T.TensorDataFilePos + T.SourceOffset;
+    FMem := T.FMemData;
+    FStreamSize := Length(FMem);
+    FOk := (T.TotElems > 0) and (FStreamSize >= T.RawByteSize);
+    if not FOk then
+      LogW('[IO] %s : FStreamSize incoherent | size=%d | raw=%d',
+        [string(T.Name), FStreamSize, T.RawByteSize]);
+    Exit;
   end;
 
-  // Politique de backend : mode UI, puis contrainte sequentielle
-  case GReaderMode of
-    ioMmap:   useMmap := True;                            // force (fallback ci-dessous)
-    ioStream: useMmap := False;
+  path := '';
+  if T.IsTransposed then path := T.TransposFile;
+  if (path = '') or not FileExists(path) then
+  begin
+    path := T.SourceFile;
+    FBase := T.TensorDataFilePos + T.SourceOffset;   // + FBase := 0 initialisé au ctor
+  end
   else
-    useMmap := (ProbeFileSize(path) <= RecommendedMmapCapBytes);
+    FBase := 0;
+
+  FStreamPos := -1;
+
+  // --- decision ---
+  useMmap := False;
+  case AForce of
+    obMmap:
+      useMmap := True;
+    obStream:
+      useMmap := False;
+  else
+    case GReaderMode of
+      ioMmap:   useMmap := True;
+      ioStream: useMmap := False;
+    else
+      useMmap := (GetFileSizeFast(path) <= RecommendedMmapCapBytes);
+    end;
   end;
 
   try
@@ -486,17 +642,20 @@ begin
       try
         FFS := TMMAPReader.Create(path);
         FStreamSize := FFS.Size;
-        if (GReaderMode = ioMmap) and (FStreamSize > RecommendedMmapCapBytes) then
-          LogW('[IO] mmap FORCE sur %s (%s > cap %s) : page-fault storm possible',
+        if (FStreamSize > RecommendedMmapCapBytes) then
+          LogW('[IO] mmap sur %s (%s > cap %s) : page-fault storm possible',
             [ExtractFileName(path), FormatBytes2f(FStreamSize),
              FormatBytes2f(RecommendedMmapCapBytes)]);
       except
         on EM: Exception do
-        begin
-          FFS := nil;
-          useMmap := False;                       // on ne meurt pas pour un mmap refuse
-          LogW('[IO] mmap impossible (%s) -> stream', [EM.Message]);
-        end;
+          if AForce = obAuto then
+          begin
+            FFS := nil;
+            useMmap := False;                       // repli doux, UNIQUEMENT en auto
+            LogW('[IO] mmap impossible (%s) -> stream', [EM.Message]);
+          end
+          else
+            raise;                                   // strict : on laisse remonter -> FOk=False
       end;
     end;
 
@@ -507,9 +666,8 @@ begin
       if FStream = INVALID_HANDLE_VALUE then
       begin
         FStream := 0;
-        if LogIsOn(lvError) then
-           LogE(SysErrorMessage(GetLastError));
-        Exit;
+        if LogIsOn(lvError) then LogE(SysErrorMessage(GetLastError));
+        Exit;                                        // FOk reste False
       end;
       if not GetFileSizeEx(FStream, FStreamSize) then
         FStreamSize := 0;
@@ -518,17 +676,21 @@ begin
     FOk := (T.TotElems > 0) and
            ((FFS <> nil) or ((FStream <> 0) and (FStream <> INVALID_HANDLE_VALUE)));
 
+    if not FOk then Exit;                            // cleanup géré par l'except englobant
+
     if LogIsOn(lvDebug) then
-      LogD('[MAPPTR] open "%s" %s -> %s | elems=%d cols=%d rows=%d | srcQK=%d srcBS=%d dstQK=%d dstBS=%d | PPC=%d MaxBE=%d | sim=%s dll=%s | backend=%s | chunk %s/%s',
+      LogD('[MAPPTR] open "%s" %s -> %s | elems=%d cols=%d rows=%d | srcQK=%d srcBS=%d dstQK=%d dstBS=%d | PPC=%d MaxBE=%d | sim=%s dll=%s | backend=%s | force=%s | chunk %s/%s',
         [string(T.Name), GGMLTypeToStr(FTypeOrg), GGMLTypeToStr(FTypeTgt),
          T.TotElems, T.Cols, T.Rows, FSrcE, FSrcBy, FDstE, FDstBy, FL, FMaxBE,
          sStrBool(FDoSim), sStrBool(FUseDLL),
-         IfThen1(GetBackend = btMmap, 'mmap', 'stream'),
+         IfThen1(GetBackend = btMmap, 'mmap', 'stream'), IfThen1(AForce = obAuto, 'ON', 'OFF') ,
          FormatBytes2f(FSrcChunk), FormatBytes2f(FDstChunk)]);
+
   except
     on E: Exception do
     begin
       LogE(E.Message);
+      FOk := False;
       FreeAll;
     end;
   end;
@@ -540,10 +702,42 @@ begin
   inherited;
 end;
 
+function TTensorReader.RawPayload: PByte;
+begin
+  Result := @FSrcBuf[0];
+end;
+
+function TTensorReader.RawScales: PByte;
+begin
+  Result := @FSTScalesBlkBuf[0];
+end;
+
+function TTensorReader.F32Data: System.PSingle;
+begin
+  Result := @FF32[0];
+end;
+
+function TTensorReader.RawBytesValid: Int64;
+begin
+  if FSrcE <= 0 then
+    Result := 0
+  else
+    Result := (FValidElem div FSrcE) * FSrcBy;   // octets payload
+end;
+
+function TTensorReader.RawScalesValid: Int64;
+begin
+  if FSrcE <= 0 then
+    Result := 0
+  else
+    Result := FValidElem div FSrcE;              // 1 octet de scale / bloc source
+end;
+
+
 // Etat utilisable : type ok + handle ouvert + buffers cohérents
 function TTensorReader.Ok: Boolean;
 begin
-  Result := FOk and ((FFS <> nil) or
+  Result := FOk and ((FMem <> nil)  or (FFS <> nil) or
     ((FStream <> 0) and (FStream <> INVALID_HANDLE_VALUE))) and
     (FMaxBE > 0) and (Length(FF32) = FMaxBE) and
     (not FDoSim or (FDstChunk > 0));
@@ -579,16 +773,25 @@ begin
     Exit;
   end;
 
+  if FMem <> nil then
+  begin
+    if (ASrcOff < 0) or (ASrcOff + ACount > Length(FMem)) then
+      Exit;                                  // EOF propre, jamais d'exception
+    Move(FMem[ASrcOff], ABuf^, ACount);
+    Exit(True);
+  end;
+
   if (FStream <> 0) and (FStream <> INVALID_HANDLE_VALUE) then
   begin
     err := 0;
-    if not SetFilePointerEx(FStream, ASrcOff, nil, FILE_BEGIN) then
-    begin
-      if LogIsOn(lvError) then
-           LogE(SysErrorMessage(GetLastError));
-      Exit;
-    end;
-    // ACount est borne par FSrcChunk (<= CMAXBE_HARD_CAP * quelques octets) :
+    if (FStreamPos <> ASrcOff) then
+      if not SetFilePointerEx(FStream, ASrcOff, nil, FILE_BEGIN) then
+      begin
+        if LogIsOn(lvError) then
+          LogE(SysErrorMessage(GetLastError));
+        Exit;
+      end;
+        // ACount est borne par FSrcChunk (<= CMAXBE_HARD_CAP * quelques octets) :
     // le cast DWORD est sur, on le verifie quand meme.
     if ACount > $FFFFFF00 then
     begin
@@ -604,12 +807,32 @@ begin
            LogE(SysErrorMessage(err));
       Exit;
     end;
+
     Result := (n = DWORD(ACount));
+    if Result then
+      FStreamPos := ASrcOff + ACount
+    else
+      FStreamPos := -1;
+
     if not Result then
       if LogIsOn(lvError) then
            LogE('fin de fichier pendant la lecture');
   end;
 end;
+
+
+function ReadAtHandle(h: THandle; off: Int64; buf: PByte; cnt: Int64): Boolean;
+var n: DWORD;
+begin
+  Result := False;
+  if (cnt <= 0) then Exit(True);
+  if h = 0 then
+    Exit; // ou h = INVALID_HANDLE_VALUE
+  if not SetFilePointerEx(h, off, nil, FILE_BEGIN) then Exit;
+  if not ReadFile(h, buf^, DWORD(cnt), n, nil) then Exit;
+  Result := (n = DWORD(cnt));
+end;
+
 
 { ============================================================================
   TTensorReader -- chargement / lecture de blocs
@@ -619,7 +842,14 @@ end;
 // Applique ensuite l'echelle NVFP4 une fois pour tout le bloc (pas par element).
 function TTensorReader.LoadBlock(ABlk: Int64): Boolean;
 var
-  off, avail, nElem, j: Int64;
+  off, avail, nElem, j, blkBase, k, idxT, stBlkEle : Int64;
+  function BytesPtr(const B: TBytes): PByte; inline;
+  begin
+    if Length(B) > 0 then
+      Result := @B[0]
+    else
+      Result := nil;
+  end;
 begin
   Result := False;
   if not Ok then
@@ -671,23 +901,81 @@ begin
     Exit; // EOF
   end;
 
-  // Dequantification du bloc entier
-  Dequant(@FSrcBuf[0], @FF32[0], Integer(nElem), FTypeOrg, FUseDLL);
+  blkBase := ABlk * FMaxBE;
 
-  // Simulation de conversion : Quant puis Re-Dequant (rendu "comme si")
-  if FDoSim then
+  // Lecture des scales de BLOC (vue FP4/FP8) : commune a Raw ET NoSim
+  stBlkEle := 0;
+  if FSTScalesFHandle <> 0 then
+    stBlkEle := GGML_BlockElems(FTypeOrg);
+  if (stBlkEle > 0) and (FTypeOrg in [GGML_TYPE_NVFP4_ST, GGML_TYPE_MXFP4_ST, GGML_TYPE_MXFP8_ST]) then
   begin
-    Quant(@FF32[0], @FSimBuf[0], Integer(nElem), FTypeTgt, FUseImpl, FRmseType);
-    Dequant(@FSimBuf[0], @FF32[0], Integer(nElem), FTypeTgt, FUseDLL);
+    if not ReadAtHandle(FSTScalesFHandle, STScalesBlkBaseOffs + (blkBase div stBlkEle), @FSTScalesBlkBuf[0], nElem div stBlkEle) then
+    begin
+      FBlk := -1;
+      FValidElem := 0;
+      Exit;
+    end;
   end;
 
-  // Echelle NVFP4 : UNE seule boucle sur le bloc (avant : par element, gaspillage)
-  if FApplyScale and (FOutScale <> 1.0) then
+  // Dequant / sim / scales :
+  if GGML_IsSTType(FTypeOrg) then
+  begin
+    DequantViewBlock(FTypeOrg, FRawType, @FSrcBuf[0], BytesPtr(FSTScalesBlkBuf), Length(FSTScalesBlkBuf), @FF32[0], nElem, FUseDLL);
+  end
+  else
+  begin
+    Dequant(@FSrcBuf[0], @FF32[0], Integer(nElem), FRawType, FUseDLL);
+  end;
+
+  // ── (1) domaine REEL du SOURCE : outer attachee au source (vue *_ST / .scale natif).
+  //    Hors simulation : c'est ce qui fait que NoSim renvoie toujours la valeur reelle.
+  if OuterFromSource and (Length(OuterScalesValues) > 0) and (FElemsPerExp > 0) then
+    ApplyExpertScaleArr(@FF32[0], nElem, FBlkBase, OuterScalesValues, FElemsPerExp, False);
+
+  if FRaw then
+  begin
+    FBlk := ABlk;
+    FBlkBase := blkBase;
+    FValidElem := nElem;
+    Result := True;
+    Exit;
+  end;
+
+  // ── (2) simulation de la CIBLE (Quant + ReDequant) ──
+  if FDoSim then
+  begin
+    if (FTypeTgt = GGML_TYPE_NVFP4) and cfg.NVFP4WriteOuterScale then
+    begin
+      // S'assurer qu'UNE outer existe pour la quantification cible :
+      // - source sans outer (BF16, F32, Qx...)  -> synthese LAZY (Ensure + Sync).
+      // - source avec outer (OuterFromSource)   -> elle est deja syncree au ctor.
+      // INCONTOURNABLE : ne JAMAIS conditionner cet appel a Length(OuterScalesValues)
+      // du lecteur (il est vide ici, c'est Ensure qui le remplit).
+      if not OuterFromSource then
+      begin
+        EnsureNVFP4OuterScales(FCurT);
+        SyncOuterScales;
+      end;
+      // aller chercher le domaine STOCKE (reelle/outer) pour que l'UE4M3 reste dans sa gamme
+      if (Length(OuterScalesValues) > 0) and (FElemsPerExp > 0) then
+        ApplyExpertScaleArr(@FF32[0], nElem, FBlkBase, OuterScalesValues, FElemsPerExp, True);
+    end;
+
+    Quant(@FF32[0], @FSimBuf[0], nElem, FTypeTgt, FUseImpl, FRmseType);
+    Dequant(@FSimBuf[0], @FF32[0], nElem, FTypeTgt, FUseDLL);
+
+    // revenir a la valeur REELLE simulee (l'outer cible est dans le domaine)
+    if (FTypeTgt = GGML_TYPE_NVFP4) and (Length(OuterScalesValues) > 0) and (FElemsPerExp > 0) then
+      ApplyExpertScaleArr(@FF32[0], nElem, FBlkBase, OuterScalesValues, FElemsPerExp, False);
+  end;
+
+  // ── (3) user-scale ──
+  if (FOutScale <> 1.0) then
     for j := 0 to nElem - 1 do
       FF32[j] := FF32[j] * FOutScale;
 
   FBlk := ABlk;
-  FBlkBase := ABlk * FMaxBE;
+  FBlkBase := blkBase;
   FValidElem := nElem;
   Result := True;
 end;
@@ -695,13 +983,19 @@ end;
 // Charge le bloc contenant AIdx ; True = au moins un element valide a cet index
 function TTensorReader.ReadAt(AIdx: Int64): Boolean;
 begin
+  if FMaxBE <= 0 then
+    Exit(False);
   Result := LoadBlock(AIdx div FMaxBE);
+  if Not Result then
+     FStreamPos := -1;
 end;
 
 // Nombre d'elements encore valides a partir de AIdx (0 = EOF / bloc non charge)
 function TTensorReader.ValidFrom(AIdx: Int64): Int64;
 begin
-  if (FBlk < 0) or (AIdx div FMaxBE <> FBlk) then
+  if (FMaxBE <= 0) or (FBlk < 0) then
+    Exit(0);
+  if (AIdx div FMaxBE <> FBlk) then
     Exit(0);
   Result := FValidElem - (AIdx - FBlkBase);
   if Result < 0 then
@@ -714,18 +1008,16 @@ begin
   Result := FF32[AIdx - FBlkBase];
 end;
 
-// Echelle de sortie : ignoree si le type cible n'est pas NVFP4
-procedure TTensorReader.SetOutScale(AScale: Double);
+// Echelle de sortie
+procedure TTensorReader.SetOutScale(AOutScale: Double);
 begin
-  if FApplyScale and (AScale > 0) then
-    FOutScale := Single(AScale)
-  else
-    FOutScale := 1.0;
+  FOutScale := Single(AOutScale)
 end;
 
 // Nouvelle taille de super-bloc (doit etre multiple du PPC).  Recalcule les
 // buffers et invalide le cache.  Retourne Ok apres reshape.
 function TTensorReader.Reshape(ANewMaxBE: Int64): Boolean;
+var stBlkEle : Int64;
 begin
   Result := False;
   if ANewMaxBE <= 0 then
@@ -741,10 +1033,18 @@ begin
   if FDoSim then
     SetLength(FSimBuf, FDstChunk);
   SetLength(FF32, ANewMaxBE);
+
   FMaxBE := ANewMaxBE;
-  FBlk := -1;
-  FBlkBase := -1;
-  FValidElem := 0;
+  FBlk := -1; FBlkBase := -1; FValidElem := 0;
+
+  stBlkEle := 0;
+  if FSTScalesFHandle <> 0 then
+     stBlkEle := GGML_BlockElems(FTypeOrg);
+  if stBlkEle > 0 then
+    SetLength(FSTScalesBlkBuf, (ANewMaxBE + stBlkEle - 1) div stBlkEle)
+  else
+    SetLength(FSTScalesBlkBuf, 0);
+  FStreamPos := -1;
   Result := Ok;
 end;
 

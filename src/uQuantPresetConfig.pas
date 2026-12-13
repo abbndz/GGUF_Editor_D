@@ -58,12 +58,12 @@ const
   CDefaultQ8_0_PRESET3: TQuantPreset = ({Name: 'Q8_0';} Rmin: 0; Rdelta: 0.33; Nstep: 32; QpStep: 0; QpNStep: 0;
     QcIter: 0; RmseType: 3; UseMAD: False; EnabledFields: [efRdelta, efNstep, efRmseType, efUseMAD]);
 
-  CDefaultQ8_1_PRESET1: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0; Nstep: 0; QpStep: 0; QpNStep: 0; QcIter: 0;
-    RmseType: 0; UseMAD: False; EnabledFields: [efRmseType, efUseMAD]);
-  CDefaultQ8_1_PRESET2: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0; Nstep: 0; QpStep: 0; QpNStep: 0; QcIter: 0;
-    RmseType: 2; UseMAD: False; EnabledFields: [efRmseType, efUseMAD]);
-  CDefaultQ8_1_PRESET3: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0; Nstep: 0; QpStep: 0; QpNStep: 0; QcIter: 0;
-    RmseType: 2; UseMAD: False; EnabledFields: [efRmseType, efUseMAD]);
+  CDefaultQ8_1_PRESET1: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0.1; Nstep: 9; QpStep: 0; QpNStep: 0;
+  QcIter: 0;  RmseType: 3; UseMAD: False; EnabledFields: [efRdelta, efNstep, efRmseType, efUseMAD]);
+  CDefaultQ8_1_PRESET2: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0.33; Nstep: 16; QpStep: 0; QpNStep: 0;
+    QcIter: 0; RmseType: 3; UseMAD: False; EnabledFields: [efRdelta, efNstep, efRmseType, efUseMAD]);
+  CDefaultQ8_1_PRESET3: TQuantPreset = ({Name: 'Q8_1';} Rmin: 0; Rdelta: 0.33; Nstep: 32; QpStep: 0; QpNStep: 0;
+    QcIter: 0; RmseType: 3; UseMAD: False; EnabledFields: [efRdelta, efNstep, efRmseType, efUseMAD]);
 
   CDefaultQ2_K_PRESET1: TQuantPreset = ({Name: 'Q2_K';} Rmin: 0.9; Rdelta: 0.05; Nstep: 36; QpStep: 0.1; QpNStep: 4;
     QcIter: 4; RmseType: 1; UseMAD: False; RadiusLs: 0; RadiusLm: 0;

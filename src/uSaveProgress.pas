@@ -57,10 +57,14 @@ type
   end;
 
   TOnSaveProgressEvent = reference to procedure(const Info: TProgressInfo);
+  TOnFire = reference to procedure(AKind: TProgressKind; ATensorIdx: Integer; ADone, ATot: Int64;
+    const AName: string = '');
 
 function NewProgress(AKind: TProgressKind): TProgressInfo;
-procedure FillProgressBase(var Info: TProgressInfo; APartNo, APartTot: Integer; AIsMetaPart: Boolean;
-  AGlobalDone, AGlobalTotal: Int64; const ASourceFile: string);
+
+procedure FillProgressBase(var Info: TProgressInfo; APartNo, APartTot: Integer; AIsMetaPart: Boolean; //
+                               AGlobalDone, AGlobalTotal: Int64; const ASourceFile: string);
+
 function ElapsedSince(AStartTick: UInt64): Int64;
 
 implementation

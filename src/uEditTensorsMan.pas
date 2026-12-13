@@ -197,7 +197,15 @@ begin
       R := 0;
       P := Pos('+', SMod);
       if P > 0 then
+      begin
         R := StrToIntDef(Copy(SMod, P + 1, MaxInt), 0);
+      end
+      else
+      begin
+        P := Pos('-', SMod);
+        if P > 0 then
+          R := StrToIntDef(Copy(SMod, P + 1, MaxInt), 0) *  - 1;
+      end;
       IMod := StrToIntDef(Copy(SMod, 4, P - 4), 0);
       if (IMod > 0) and (((LayerIdx - R) mod IMod) <> 0) then
         Exit(False);
@@ -245,17 +253,27 @@ begin
   end;
 end;
 
+
 // Procédure centralisée pour transférer un tenseur sélectionné vers la sortie
 procedure TransferSelectedTensorToOut(SourceId: Integer; const FromCombo, ToCombo, ModCombo: TComboBox;
   AllLayers: Boolean);
 var
   SrcMod: TGGUFFile;
   TSrc, TCurrent: TGGUFTensorInfo;
-  I, J: Integer;
+  I, J, IndxTO: Integer;
   TargetPattern, TargetName: string;
-  Found: Boolean;
-  CloneT: TGGUFTensorInfo;
+  Found,FoundO: Boolean;
+  CloneT, CloneTO : TGGUFTensorInfo;
   MatchPattern, MatchLayers: Boolean;
+
+  procedure AddTensorToOut(ModelOut: TGGUFFile; T: TGGUFTensorInfo); // helper local unique (add/remplace dédupliqué par nom)
+  begin
+    CloneT := T.Clone;
+    CloneT.SourceId := SourceId;
+    AddTensorToOut(frmEditTensors.FModelOut, CloneT);
+    if CloneT.OuterScaleTensor <> nil then
+      AddTensorToOut(frmEditTensors.FModelOut, CloneT.OuterScaleTensor.Clone); // FMemData suit (IsMemData)
+  end;
 begin
   if SourceId = SRC_MODEL1 then
   begin
@@ -312,6 +330,12 @@ begin
     begin
       CloneT := TCurrent.Clone;
       CloneT.SourceId := SourceId;
+      if TCurrent.OuterScaleTensor <> nil then
+      begin
+        CloneTO := TCurrent.OuterScaleTensor.Clone;
+        CloneTO.SourceId := SourceId;
+        CloneT.OuterScaleTensor := CloneTO;
+        end;
 
       // Ajout ou mise à jour dans ModelOut
       Found := False;
@@ -319,14 +343,34 @@ begin
       begin
         if SameText(string(TGGUFTensorInfo(frmEditTensors.FModelOut.Tensors[J]).Name), string(TCurrent.Name)) then
         begin
+          //frmEditTensors.FModelOut.Tensors[J].Free;
           frmEditTensors.FModelOut.Tensors[J] := CloneT;
-          // TObjectList(True) libère l'ancien
+                    // TObjectList(True) libère l'ancien
+          //indxTO := frmEditTensors.FModelOut.Tensors.IndexOf();
           Found := true;
           Break;
         end;
       end;
       if not Found then
         frmEditTensors.FModelOut.Tensors.Add(CloneT);
+        // Ajout ou mise à jour dans ModelOut OuterScaleTensor
+      if TCurrent.OuterScaleTensor <> nil then
+      begin
+        Found := False;
+        for J := 0 to frmEditTensors.FModelOut.Tensors.Count - 1 do
+        begin
+          if SameText(string(TGGUFTensorInfo(frmEditTensors.FModelOut.Tensors[J]).Name), string(CloneTO.Name)) then
+          begin
+            //frmEditTensors.FModelOut.Tensors[J].Free;
+            frmEditTensors.FModelOut.Tensors[J] := CloneTO;
+                    // TObjectList(True) libère l'ancien
+            Found := true;
+            Break;
+          end;
+        end;
+        if not Found then
+          frmEditTensors.FModelOut.Tensors.Add(CloneTO);
+      end;
     end;
   end;
   CalculateAllPatternSizes(frmEditTensors.FModelOut);

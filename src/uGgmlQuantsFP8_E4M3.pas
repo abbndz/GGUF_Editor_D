@@ -81,9 +81,8 @@ begin
   Result := Q;
 end;
 
-// ---------------------------------------------------------------------------
+
 // E4M3 : encode
-// ---------------------------------------------------------------------------
 function FP32ToF8E4M3(const F: Single): Byte;
 var
   U, M23: Cardinal;
@@ -128,10 +127,9 @@ begin
   Result := Byte(Sign or (E shl 3) or M);
 end;
 
-// ---------------------------------------------------------------------------
+
 // E5M2 : encode (E5M2 possede l'infini ; si tu preferes saturer a 57344,
 // remplace $7C par $7B dans les deux Exit de saturation)
-// ---------------------------------------------------------------------------
 function FP32ToF8E5M2(const F: Single): Byte;
 var
   U, M23: Cardinal;
@@ -171,9 +169,8 @@ begin
   Result := Byte(Sign or (E shl 2) or M);
 end;
 
-// ---------------------------------------------------------------------------
+
 // LUT de decodage (construites une seule fois)
-// ---------------------------------------------------------------------------
 procedure InitLUT_E4M3;
 var
   B, E, M: Integer;
@@ -234,9 +231,7 @@ begin
   Result := LUT_E5M2[B];
 end;
 
-// ---------------------------------------------------------------------------
 // Rangees
-// ---------------------------------------------------------------------------
 procedure DequantFP8_E4M3(const Data: PByte; Dest: PSingle; n: Integer);
 var
   i: Integer;
@@ -326,6 +321,8 @@ begin
       if LUT_E5M2[FP32ToF8E5M2(LUT_E5M2[K])] <> LUT_E5M2[K] then
         raise EGGML.CreateFmt('SelfTestFP8 E5M2 round-trip: $%.2X', [K]);
 end;
+
+
 
 initialization
   InitLUT_E4M3;

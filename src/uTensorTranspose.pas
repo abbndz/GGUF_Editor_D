@@ -21,6 +21,9 @@ type
       const ModelFileName: string; const OnProgress: TProgressProc = nil); static;
     class procedure ExecuteTransposition2(const T: TGGUFTensorInfo; const SourceStream: TStream;
       const ModelFileName: string; const OnProgress: TProgressProc = nil); static;
+
+    class procedure ExecuteTranspositionFP4(const T: TGGUFTensorInfo; const SourceStream: TStream;
+                               const ModelFileName: string; const OnProgress: TProgressProc = nil);
   end;
 
 implementation
@@ -50,22 +53,27 @@ begin
 end;
 
 class procedure TTransposeEngine.SetTransposDims(var T: TGGUFTensorInfo);
-var
-  TempR: Int64;
+var Temp: Int64;
 begin
-  // Si le tenseur est 2D, on inverse aussi Dims[0] et Dims[1]
-  // Échanger Rows/Cols et Dims pour cohérence avec le viewer
-  if T.NDims = 2 then
+  // 3D MoE : on échange UNIQUEMENT les 2 premières dims (cols<->rows),
+  // la dim 2 (=experts) ne bouge PAS. La transposition se fait PAR EXPERT.
+  if T.NDims = 3 then
   begin
-    T.IsTransposed := Not T.IsTransposed;
-    TempR := T.Rows;
-    T.Rows := T.Cols;
-    T.Cols := TempR;
-    TempR := T.Dims[0];
-    T.Dims[0] := T.Dims[1];
-    T.Dims[1] := TempR;
+    T.IsTransposed := not T.IsTransposed;
+    Temp := T.Dims[0]; T.Dims[0] := T.Dims[1]; T.Dims[1] := Temp;
+    T.Cols := T.Dims[0];
+    T.Rows := T.Dims[1] * T.Dims[2];     // rows agrège (out*experts) comme avant
+    Exit;
+  end;
+
+  if T.NDims = 2 then                    // 2D classique : comportement conservé
+  begin
+    T.IsTransposed := not T.IsTransposed;
+    Temp := T.Rows; T.Rows := T.Cols; T.Cols := Temp;
+    Temp := T.Dims[0]; T.Dims[0] := T.Dims[1]; T.Dims[1] := Temp;
   end;
 end;
+
 
 class procedure TTransposeEngine.ExecuteTransposition1(const T: TGGUFTensorInfo; const SourceStream: TStream;
   const ModelFileName: string; const OnProgress: TProgressProc = nil);
@@ -237,5 +245,55 @@ begin
     fStream.Free;
   end;
 end;
+
+
+{ Transpose brute d'une data FP4 (U8/I8 : 2 valeurs par octet) pour un tenseur MoE 3D.
+  En entrée : grille par expert [rows][cols] de demi-octets, cols contiguës.
+  En sortie : grille par expert [cols][rows], rows contiguës.
+  (in == out ici, donc la shape finale est identique -> compatible GGUF.) }
+class procedure TTransposeEngine.ExecuteTranspositionFP4(
+  const T: TGGUFTensorInfo; const SourceStream: TStream;
+  const ModelFileName: string; const OnProgress: TProgressProc = nil);
+var
+  experts, inW, outW, inBytesPerRow, expertBytes, inElems, outElems: Int64;
+  src, dst: TBytes;
+  e, r, c, rb, cb, halfIn, halfOut: Int64;
+  b: Byte;
+  TmpPath: string; fs: TFileStream;
+begin
+  if (T = nil) or (T.NDims <> 3) then Exit;
+  // dims AVANT transpose : Dims[0]=cols(=in), Dims[1]=rows(=out par expert), Dims[2]=experts
+  inW := T.Dims[0]; outW := T.Dims[1]; experts := T.Dims[2];
+  inElems := inW * outW;                     // valeurs FP4 par expert (contigu)
+  expertBytes := inElems div 2;              // octets par expert (2 FP4/octet)
+  inBytesPerRow := inW div 2;                // octets d'1 ligne d'in
+
+  SourceStream.Position := T.TensorDataFilePos + T.SourceOffset;
+  SetLength(src, expertBytes * experts);
+  SourceStream.ReadBuffer(src[0], Length(src));
+
+  SetLength(dst, Length(src));
+  halfIn := inW div 2; halfOut := outW div 2;
+  for e := 0 to experts - 1 do
+    for r := 0 to outW - 1 do
+      for c := 0 to inW - 1 do
+      begin
+        // lit le demi-octet (r,c) dans src ; écrit en (c,r) dans dst
+        rb := e * expertBytes + r * inBytesPerRow + (c div 2);
+        b := src[rb];
+        if (c and 1) = 0 then b := b and $0F else b := (b shr 4) and $0F;
+        cb := e * expertBytes + c * (outW div 2) + (r div 2);   // dst : [in][out], out contigu
+        if (r and 1) = 0 then
+          dst[cb] := (dst[cb] and $F0) or b
+        else
+          dst[cb] := (dst[cb] and $0F) or (b shl 4);
+      end;
+
+  TmpPath := GetModelTmpFileName(ModelFileName, string(T.NameOrg));
+  fs := TFileStream.Create(TmpPath, fmCreate);
+  try fs.WriteBuffer(dst[0], Length(dst)); finally fs.Free; end;
+  if Assigned(OnProgress) then OnProgress(100);
+end;
+
 
 end.

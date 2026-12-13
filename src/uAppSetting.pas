@@ -12,6 +12,8 @@ type
     PageControl1: TPageControl;
     TabSheet1: TTabSheet;
     TabSheet2: TTabSheet;
+    TabSheet3: TTabSheet;
+    
     chkSaveMetaSeparate: TCheckBox;
     lblSplitHint: TLabel;
     cmbSplitSize: TComboBox;
@@ -25,7 +27,6 @@ type
     lblPtsPerBin: TLabel;
     lblHistStride: TLabel;
     lblNVFP4Hint: TLabel;
-    edtNVFP4: TEdit;
     btnApply: TButton;
     btnSave: TButton;
     btnCancel: TButton;
@@ -47,6 +48,20 @@ type
     lblDelimiter: TLabel;
     cbGgmlDll: TComboBox;
     btnDllBrowse: TButton;
+    lbNVFP4View: TLabel;
+    cbNVFP4View: TComboBox;
+    edtNVFP4: TComboBox;
+    
+    chkAttachGGUFScales: TCheckBox;
+    chkWriteOuterScale: TCheckBox;
+    lblSufScale: TLabel;
+    lblSufWeight: TLabel;
+    lblSufAmax: TLabel;
+    lblSufOuterDen: TLabel;
+    edtSufScale: TEdit;
+    edtSufWeight: TEdit;
+    edtSufAmax: TEdit;
+    edtSufOuterDen: TEdit;
     procedure FormShow(Sender: TObject);
     procedure chkSaveMetaSeparateClick(Sender: TObject);
     procedure chkShowBlockSClick(Sender: TObject);
@@ -58,6 +73,7 @@ type
     procedure cbUseImplChange(Sender: TObject);
     procedure chkCapAutoClick(Sender: TObject);
     procedure btnDllBrowseClick(Sender: TObject);
+    procedure cbNVFP4ViewChange(Sender: TObject);
   private
     procedure SetCfgFromUi(var c: TGlobalConfig);
     procedure SetUiFromCfg(var c: TGlobalConfig);
@@ -128,7 +144,10 @@ begin
   c.UseAutoSignature := chkAutoSignature.Checked;
   c.AutoSignatureTemplate := edtSignatureText.Text;
 
-  c.VFP_Scale := StrToFloatDef(edtNVFP4.Text, 0.000081380208333);
+  c.UserFP_Scale := StrToFloatDef(edtNVFP4.Text, 0.000081380208333);
+
+  c.NVFP4ViewMode := ClampInt(cbNVFP4View.ItemIndex, 0, 1);
+  GViewNVFP4 := (c.NVFP4ViewMode = 1);
 
   // VISUALISATION
   c.TVNumBins := StrToIntDef(edtNumBins.Text, 1024);
@@ -150,6 +169,16 @@ begin
   if chkCapAuto.Checked then c.IOMapCapMb := 0
   else c.IOMapCapMb := ClampInt(TEdit_ReadInt(edtCapMb, 0), 16, 262144);
   c.IOChunkKb := ClampInt(TEdit_ReadInt(edtChunkKb, 0), 0, 65536);
+
+  c.NVFP4AttachOuterScales := chkAttachGGUFScales.Checked;
+  c.NVFP4WriteOuterScale  := chkWriteOuterScale.Checked;
+  //c.NVFP4SkipBlockScale   := chkSkipBlockScale.Checked;
+  //c.NVFP4ExactRepack      := chkExactRepack.Checked;
+  //c.NVFP4Denominator      := Max(1.0, StrToFloatDef(edtDen.Text, 2688.0));
+  c.NVFP4ScaleSuffix      := edtSufScale.Text;
+  c.NVFP4WeightSuffix     := edtSufWeight.Text;
+  c.NVFP4AmaxSuffix       := edtSufAmax.Text;
+  c.NVFP4OuterDenSuffix   := edtSufOuterDen.Text;
 
 end;
 
@@ -182,7 +211,8 @@ begin
   chkShowOutlierS.Checked := c.bShowOutlierS;
   chkShowBlockS.Checked := c.bShowBlockS;
 
-  edtNVFP4.Text := FloatToStr(c.VFP_Scale);
+  edtNVFP4.Text := FloatToStr(c.UserFP_Scale);
+  cbNVFP4View.ItemIndex := c.NVFP4ViewMode;
 
   // MISC
   edtExportDelim.Text := c.ExportDelimiter;
@@ -192,6 +222,16 @@ begin
   edtCapMb.Enabled := not chkCapAuto.Checked;  edtCapMb.ReadOnly := chkCapAuto.Checked;
   TEdit_WriteInt(edtCapMb, RecommendedMmapCapBytes shr 20);  // plafond courant en Mo
   TEdit_WriteInt(edtChunkKb, c.IOChunkKb);
+
+  chkAttachGGUFScales.Checked := c.NVFP4AttachOuterScales;
+  chkWriteOuterScale.Checked  := c.NVFP4WriteOuterScale;
+  //chkSkipBlockScale.Checked   := c.NVFP4SkipBlockScale;
+  //chkExactRepack.Checked      := c.NVFP4ExactRepack;
+  //edtDen.Text := FloatToStr(c.NVFP4Denominator);
+  edtSufScale.Text    := c.NVFP4ScaleSuffix;
+  edtSufWeight.Text   := c.NVFP4WeightSuffix;
+  edtSufAmax.Text     := c.NVFP4AmaxSuffix;
+  edtSufOuterDen.Text := c.NVFP4OuterDenSuffix;
 
   GgmlDllFill;
 end;
@@ -242,7 +282,7 @@ begin
     if not Dlg.Execute then
       Exit;
 
-    if not GgmlDllUsable(Dlg.FileName) then
+    if not FileExists(ResolveGgmlDllPath(Dlg.FileName))then
     begin
       eLogMsg('[SETTINGS] DLL injoignable : ' + Dlg.FileName, -1, -1, lvWarn);
       Exit;
@@ -288,6 +328,15 @@ end;
 procedure TfrmSettings.chkSaveMetaSeparateClick(Sender: TObject);
 begin
   cfg.SaveMetaSeparate := chkSaveMetaSeparate.Checked;
+end;
+
+procedure TfrmSettings.cbNVFP4ViewChange(Sender: TObject);
+begin
+  cfg.NVFP4ViewMode := cbNVFP4View.ItemIndex;
+  GViewNVFP4 := (cfg.NVFP4ViewMode = 1);
+  cfgSaveSettings(cfg);
+  if (frmViewTensors <> nil) and (frmViewTensors.FGlobalMaxElems > 0) then
+    frmViewTensors.RefreshActiveView(True);   // redraw immédiat
 end;
 
 procedure TfrmSettings.cbRmseTypeChange(Sender: TObject);

@@ -32,7 +32,8 @@ function FormatSpeedMBs(ABytes, AMS: Int64): string;           // remplace Speed
 function UnFormatSizeStrMbGb(sSizeStr: string): Int64;
 function FormatBytes2f(Bytes: Int64): string;                  // locale-safe
 function FormatCount(N: Int64): string;                        // '1 234 567'
-function FormatFloat4f(const V: Double): string;               // négatifs OK
+function FormatFloat4f(const V: Single): string;               // négatifs OK
+function FormatFloat6f(const V: Single): string;
 function PctOf(ADone, ATotal: Int64): string;
 function PctD(ADone, ATotal: Int64): Int64;
 function FormatPctD(ADone, ATotal: Int64): string;
@@ -368,20 +369,59 @@ end;
 
 
 // FormatFloat4f : gère les négatifs (Abs) + séparateur '.' + borne basse réaliste
-function FormatFloat4f(const V: Double): string;
-var a: Double; pat: string;
+function FormatFloat4f(const V: Single): string;
+var a: Single; pat: string;
 begin
-  if IsNan(V) or IsInfinite(V) then Exit('NaN');
+  if IsNan(V) then
+    Exit('NaN');
+  if IsInfinite(V) then
+    Exit('Infin');
   a := Abs(V);
   //if a >= 1000 then pat := '# ##0'
-  if a >= 1000 then pat := '###0'
-  else if a >= 100 then pat := '0.#'
-  else if a >= 10  then pat := '0.##'
-  else if a >= 1   then pat := '0.###'
-  else if a = 0   then Exit('0')
-  else if a >= 0.0001 then pat := '0.####'
-  else Exit(Format('%.2e', [V], InvFS));           // petits poids : notation scientifique
+  if a >= 1000 then
+    pat := '###0'
+  else if a >= 100 then
+    pat := '0.#'
+  else if a >= 10 then
+    pat := '0.#0'
+  else if a > 0.001 then
+    pat := '0.###0'
+  else if a = 0 then
+    Exit('0.0000')
+  else
+    pat := '0.0e+0';
+
   Result := FormatFloat(pat, V, InvFS);
+  if V > 0 then
+    Result := ' ' + Result;
+end;
+
+function FormatFloat6f(const V: Single): string;
+var
+  a: Single;
+  pat: string;
+begin
+  if IsNan(V) then
+    Exit('NaN');
+  if IsInfinite(V) then
+    Exit('Infin');
+  a := Abs(V);
+  if a >= 1000 then
+    pat := '###0.#'
+  else if a >= 100 then
+    pat := '0.##0'
+  else if a >= 10 then
+    pat := '0.###0'
+  else if a > 0.0001 then
+    pat := '0.####00'
+  else if a = 0 then
+    Exit('0.000000')
+  else
+    pat := '0.00e+00';
+
+  Result := FormatFloat(pat, V, InvFS);
+  if V >= 0 then
+    Result := ' ' + Result;
 end;
 
 function PctD(ADone, ATotal: Int64): Int64;

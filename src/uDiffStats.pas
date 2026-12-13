@@ -264,13 +264,13 @@ begin
 
   Inc(Count);
   if V1 > MaxVal1 then
-    MaxVal1 := V1
-  else if V1 < MinVal1 then
+    MaxVal1 := V1;
+  if V1 < MinVal1 then
     MinVal1 := V1;
 
   if V2 > MaxVal2 then
-    MaxVal2 := V2
-  else if V2 < MinVal2 then
+    MaxVal2 := V2;
+  if V2 < MinVal2 then
     MinVal2 := V2;
 
   SumD := SumD + D;

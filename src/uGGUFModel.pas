@@ -6,32 +6,59 @@ uses
   Classes, SysUtils, Contnrs, uGGUFTypes, uGGMLTypes, uGGMLConstants;
 
 type
-  EGGUF = class(Exception);
+
 
   TGGUFTensorInfo = class
   private
+
   public
     Name: TGgufStr;
     NameOrg: TGgufStr;
     IsNameMapped: Boolean;
-    NDims: Cardinal;
+    NDims: Integer;
     TotElems: Int64;
     Cols, Rows: Int64;
     Dims: array of Int64;
+    // Dimensions physiques telles qu'elles existent dans le fichier source.
+    // Pour un FP4 U8 : product(PayloadShape) = nombre d'octets payload.
+    // Pour un FP8   : product(PayloadShape) = nombre d'octets payload.
+    DimsST: array of Int64;
     TensorType: Integer; // Type ACTUEL (peut être celui d'origine ou le type cible si marqué)
     IsSafetensors: Boolean;
     TensorTypeOrg: Integer; // Type GGML original
+    // Type TypeGGML pour les types brut des octets du fichier source. Exemple :
+    //   NVFP4_ST  -> GGML_TYPE_I8
+    //   FP8_ST    -> GGML_TYPE_F8_E4M3
+    TensorTypeST: Integer; // // type Safetensor (ST) des octets
+
     IsConverted: Boolean; // True si ce tenseur doit être converti lors de l'écriture / Affichage
     UseImpl, RmseType: Integer;
 
     IsTransposed: Boolean; // Indique que le tenseur est actuellement "patché" par un fichier temporaire
     TransposFile: string; // Chemin du fichier temporaire (ex: ./tmp/tensor_name.bin)
 
+    IsMemData: Boolean;          // True : lire ecrire depuis OuterScalesValues, jamais depuis un fichier
+    OuterScaleTensor: TGGUFTensorInfo;// lien non-owning poids -> <name>.scale (null = OK)
+    OuterScalesValues: TArrayOfSingle;  // echelle par expert partagee par le POIDS (niveau 3 NVFP4)
+    // True si EScaleVals est valide et ne doit pas être recalculé.
+    OuterScalesValid: Boolean;
+    // OuterFromSource :   True  : OuterScalesValues vient du SOURCE (.scale GGUF / meta ST)
+    //   False : outer synthetisee pour la CIBLE NVFP4 (ne pas appliquer en lecture)  :
+    OuterFromSource: Boolean;
+    FMemData: TBytes;            // donnees en RAM (ex : .scale F32 [128]) ; source d'ecriture
+    // EScaleVals : en RAM , Entrée ST : w2_weight_amax ÷ w2_weight_outer_scale_denominator
+    // dtype = F32 , Rôle : niveau 3 outer par expert , chargé au chargement
+
+    STScalesBlkFileName: string;   // fichier ST contenant <base>_scale (E4M3 par 16)
+    STScalesBlkBaseOffs: Int64;    // offset des donnees de ce scale
+    // FScaleBuf : Échelles de bloc , niveau 2 : 1 octet (dtype=F8_E4M3) d'échelle par 16 nibbles
+    // Entrée ST : w2_weight_scale
     Offset: Int64;
     SourceOffset: Int64;
     TensorDataFilePos: Int64;
     ByteSize: Int64;
     ByteSizeOrg: Int64; // Taille des données brutes avant toute quantification
+    ByteSizeST: Int64;
     SourceFile: string; // multi-sources
     SourceId: Word; // ID source d’origine (1:Inp1 ou 2:Inp2, ...)
 
@@ -50,6 +77,12 @@ type
     function GetRows(): Int64;
     function CalcSizeByGGML(): Int64;
     function Clone: TGGUFTensorInfo;
+
+    function HasMemData: Boolean;inline;
+    procedure SetMemDataSingles(const V: TArrayOfSingle); // stocke en TBytes + aligne les tailles
+
+    // Helpers utiles.
+    function RawByteSize: Int64; inline;
 
     class function GetRowSize(VT: Integer; n: Int64): Int64;
     class function GetTensorDataSize(VT: Integer; const Shape: array of Int64): Int64;
@@ -102,21 +135,35 @@ begin
   TensorDataFilePos := 0;
   ByteSize := 0;
   ByteSizeOrg := 0;
+  ByteSizeST := 0;
   SourceFile := '';
   LayerCount := 1;
   LayerIndex := -1;
   TensorPatternName := '';
   PatternGlobalSize := 0;
-  TensorType := 0;
-  TensorTypeOrg := 0;
+  TensorType := -1;
+  TensorTypeOrg := -1;
+  TensorTypeST := -1;
   IsConverted := False;
   IsTransposed := False;
   TransposFile := '';
+
+  SetLength(Dims, 0);
+  SetLength(DimsST, 0);
+
+  IsMemData := False;
+  OuterScaleTensor := nil;
+  OuterScalesValid := False;
+  OuterFromSource := False;
+
+  STScalesBlkFileName := '';
+  STScalesBlkBaseOffs := 0;
 end;
 
 destructor TGGUFTensorInfo.Destroy;
 begin
   SetLength(Dims, 0);
+  SetLength(DimsST, 0);
   inherited;
 end;
 
@@ -188,11 +235,22 @@ var
   i: Integer;
 begin
   Result := TGGUFTensorInfo.Create;
+
   Result.Name := Name;
   Result.NDims := NDims;
+
   SetLength(Result.Dims, Length(Dims));
   for i := 0 to Length(Dims) - 1 do
     Result.Dims[i] := Dims[i];
+
+  // Copie des dims physiques.
+  SetLength(Result.DimsST, Length(DimsST));
+  for i := 0 to Length(DimsST) - 1 do
+    Result.DimsST[i] := DimsST[i];
+
+  Result.TensorTypeST := TensorTypeST;
+  Result.ByteSizeST := ByteSizeST;
+
   Result.Cols := Cols;
   Result.Rows := Rows;
   Result.TotElems := TotElems;
@@ -224,6 +282,42 @@ begin
   Result.PatternGlobalSize := PatternGlobalSize;
   Result.Keep := Keep;
   Result.SeriesColor := SeriesColor;
+
+  Result.STScalesBlkFileName := STScalesBlkFileName;
+  Result.STScalesBlkBaseOffs := STScalesBlkBaseOffs;
+
+  Result.IsMemData := IsMemData;
+  Result.FMemData := FMemData;
+  Result.OuterScalesValues := OuterScalesValues;
+  Result.OuterScaleTensor := OuterScaleTensor;
+  Result.OuterScalesValid := OuterScalesValid;
+  Result.OuterFromSource := OuterFromSource;
+  //Pas de SetLength + Move ici — volontairement.
+  //SetLength(Result.FMemData, Length(FMemData));
+  //Move(FMemData[0], Result.FMemData[0],Length(FMemData));
+end;
+
+function TGGUFTensorInfo.HasMemData: Boolean;
+begin
+  Result := IsMemData and (Length(FMemData) > 0);
+end;
+
+procedure TGGUFTensorInfo.SetMemDataSingles(const V: TArrayOfSingle);
+begin
+  SetLength(FMemData, Length(V) * 4);
+  if Length(V) > 0 then
+    Move(V[0], FMemData[0], Length(V) * 4);
+  IsMemData := Length(FMemData) > 0;
+end;
+
+function TGGUFTensorInfo.RawByteSize: Int64;
+begin
+  if ByteSizeST > 0 then
+    Result := ByteSizeST
+  else if ByteSizeOrg > 0 then
+    Result := ByteSizeOrg
+  else
+    Result := ByteSize;
 end;
 
 { TGGUFFile }
@@ -507,9 +601,12 @@ begin
   for i := 0 to KVs.Count - 1 do
     if not KVShouldIgnoreInMerge(string(TGGUFKeyValue(KVs[i]).Key)) then
       Result.KVs.Add(TGGUFKeyValue(KVs[i]).Clone);
+
   for i := 0 to Tensors.Count - 1 do
     Result.Tensors.Add(TGGUFTensorInfo(Tensors[i]).Clone);
 end;
+
+
 
 end.
 

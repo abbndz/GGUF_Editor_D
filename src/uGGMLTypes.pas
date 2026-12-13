@@ -100,16 +100,9 @@ type
 
 function ResolveGgmlDllPath(const ARaw: string): string;
 
-/// Vrai si AName est chargeable (fichier existant, ou nom nu = recherche PATH par Windows)
-function GgmlDllUsable(const AName: string): Boolean;
-/// Ecrit [General] DLLName dans cfg_ggml_type.ini -> applique AU PROCHAIN LANCEMENT.
-/// TIniFile modifie la cle EN PLACE : [Types], [BlockElems], [DLLFunctions] et les
-/// commentaires survivent (pas de reecriture integrale du fichier).
 function GgmlWriteDllName(const AName: string): Boolean;
 
-  // API PUBLIQUE GGML (Utilitaires bas niveau)
-  // Note architecturale : Pour les opérations de haut niveau, privilégiez
-  // TGGUFTensorInfo.GetRowSize() et TGGUFTensorInfo.GetTensorDataSize()
+
 procedure GgmlWarmUpIQxx;
 function GGMLTypeCount: Integer;
 function GGMLTypeCountDLL: Integer;
@@ -126,12 +119,20 @@ function GGML_TypeIsQuant(VT: Integer): Boolean;
 
 // Calculs de taille GGML standards
 function GGML_RowSize(VT: Integer; n: Int64): Int64;
+function GGML_ComputeSimBlocks(TypeOrg, TypeTgt: Integer; DoSim: Boolean; out SrcE, SrcBy, DstE, DstBy, PPC: Int64): Boolean;
 function GGML_TensorDataSize(VT: Integer; const Shape: array of Int64): Int64;
 
 // Accès aux procédures DLL
 function GetDequantProc(TypeId: Integer): TDequantProc;
 function GetQuantRefProc(TypeId: Integer): TQuantRefProc;
 function GetQuantImplProc(TypeId: Integer): TQuantImplProc;
+
+function GGML_GgufTypeFromSTType(VT: Integer): Integer;
+
+function GGML_IsSTType(VT: Integer): Boolean; inline;
+function GGML_TypeHasOuterScale(VT: Integer): Boolean; inline;
+function GGML_STIsFP4(VT: Integer): Boolean; inline;
+
 
 var
   GetRowSizeFunc: TRowSizeProc;
@@ -142,17 +143,19 @@ var
 
 implementation
 
-uses uQuantPresetConfig, uAppConfig, uStrUtils;
+uses
+  uQuantPresetConfig, uFpScaleMeta, uAppConfig, uStrUtils;
+
 
 { TGGMLRegistry }
 
 constructor TGGMLRegistry.Create;
 begin
   inherited Create;
-  SetLength(FConfigs, 64);
-  SetLength(FDequantProcs, 64);
-  SetLength(FQuantRefProcs, 64);
-  SetLength(FQuantImplProcs, 64);
+  SetLength(FConfigs, 96);
+  SetLength(FDequantProcs, 96);
+  SetLength(FQuantRefProcs, 96);
+  SetLength(FQuantImplProcs, 96);
   FCount := 0;
   FCountDLL := 0;
   FLibHandle := 0;
@@ -172,13 +175,6 @@ begin
     FreeLibrary(FLibHandle);
   end;
   inherited Destroy;
-end;
-
-function GgmlDllUsable(const AName: string): Boolean;
-var R: string;
-begin
-  R := ResolveGgmlDllPath(AName);
-  Result := FileExists(R) or (ExtractFilePath(R) = '');  // nom nu -> laisse Windows decider
 end;
 
 function GgmlWriteDllName(const AName: string): Boolean;
@@ -234,15 +230,17 @@ begin
     SetLength(FQuantImplProcs, 0);
     SetLength(FConfigs, 0);
   end;
+
   LoadDefaults; // Base GGML native
   if (IniPath <> '') and FileExists(IniPath) then
     LoadFromIni(IniPath); // Surcharges/Extensions INI
 
+  AddSoftwareTypes; // Types Safetensors  logiciels (FP8, futurs ...)
+
   LoadPresetsFromIni(); // Surcharges/Extensions INI
 
-  AddSoftwareTypes; // Types Safetensors  logiciels (FP8, futurs ...)  *
   if LoadLib then
-  LoadFunsFromDLL; // Chargement des pointeurs DLL
+     LoadFunsFromDLL; // Chargement des pointeurs DLL
 end;
 
 function TGGMLRegistry.IsDllLoaded: Boolean;
@@ -392,11 +390,11 @@ procedure TGGMLRegistry.LoadDefaults;
 var
   i,j: Integer;
 begin
-  SetLength(FConfigs, 64);
-  SetLength(FDequantProcs, 64);
-  SetLength(FQuantRefProcs, 64);
-  SetLength(FQuantImplProcs, 64);
-  FCount := Length(CDefaultGGMLTypeIsQuant); // 42;
+  SetLength(FConfigs, 96);
+  SetLength(FDequantProcs, 96);
+  SetLength(FQuantRefProcs, 96);
+  SetLength(FQuantImplProcs, 96);
+  FCount := Length(CDefaultGGMLTypeDLLFunDequant);//  Length(CDefaultGGMLTypeIsQuant); // 42;
   FCountDLL := FCount;
   // FStrGGMLDLLName := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + CStrGGMLDLLName;
   FStrGGMLDLLName := CStrGGMLDLLName;
@@ -414,7 +412,6 @@ begin
     FConfigs[i].DequantPName := CDefaultGGMLTypeDLLFunDequant[i];
     FConfigs[i].QuantRefName := CDefaultGGMLTypeDLLFunQuantRef[i];
     FConfigs[i].QuantImplName := CDefaultGGMLTypeDLLFunQuantImpl[i];
-
 
     // Chargement des défauts pour les profils
     //if FConfigs[i].IsQuant then
@@ -446,10 +443,10 @@ begin
       FCountDLL := Count;
       if Count > 64 then
       begin
-        SetLength(FConfigs, Count);
-        SetLength(FDequantProcs, Count);
-        SetLength(FQuantRefProcs, Count);
-        SetLength(FQuantImplProcs, Count);
+        SetLength(FConfigs, Count + 64);
+        SetLength(FDequantProcs, Count + 64);
+        SetLength(FQuantRefProcs, Count + 64);
+        SetLength(FQuantImplProcs, Count + 64);
       end;
 
       for i := 0 to Count - 1 do
@@ -536,17 +533,44 @@ end;
 procedure TGGMLRegistry.AddSoftwareTypes;
 const
   // Liste extensible pour les types sans support DLL natif (GGML v3 ou futurs standards)
-SoftTypes:
-array [0 .. 2] of record Name: string;
-BlockElems, BlockBytes: Integer;
-DLLDec, DLLQuantRef, DLLQuantImpl: string;
-end
-= ( //
-//  (Name: 'F8_E4M3'; BlockElems: 1; BlockBytes: 1; DLLDec: ''; DLLQuant: ''), //
-  (Name: 'F8_E5M2'; BlockElems: 1; BlockBytes: 1; DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''), //
-  (Name: 'F8_E4M3FN'; BlockElems: 1; BlockBytes: 1; DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''), //
-  (Name: 'F8_E5M2FN'; BlockElems: 1; BlockBytes: 1; DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: '') //
-  );
+  // NVFP4_ST / MXFP4_ST / FP8_ST sont des types LOGIQUES internes.
+  // Ils représentent une vue Safetensors :
+  //   - données payload dans le fichier source ;
+  //   - scales externes dans FPScaleFile / FPScaleBase ;
+  //   - éventuellement outer scale par expert dans EScaleVals.
+SoftTypes: array [0 .. 5] of
+    record
+      Name: string;
+      IsQuant : Boolean;
+      BlockElems: Integer;
+      BlockBytes: Integer;
+      DLLDec, DLLQuantRef, DLLQuantImpl: string;
+    end = (
+      (Name: 'F8_E5M2';
+       IsQuant : False ; BlockElems: 1; BlockBytes: 1;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''),
+
+      (Name: 'F8_E4M3FN';
+       IsQuant : False ; BlockElems: 1; BlockBytes: 1;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''),
+
+      (Name: 'F8_E5M2FN';
+       IsQuant : False ; BlockElems: 1; BlockBytes: 1;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''),
+
+      // Types logiques pour les vues Safetensors.
+      (Name: 'NVFP4_ST';
+       IsQuant : True ; BlockElems: 16; BlockBytes: 8;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''),
+
+      (Name: 'MXFP4_ST';
+       IsQuant : True ; BlockElems: 32; BlockBytes: 16;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: ''),
+
+      (Name: 'MXFP8_ST';
+       IsQuant : True ; BlockElems: 32; BlockBytes: 32;
+       DLLDec: ''; DLLQuantRef: ''; DLLQuantImpl: '')
+    );
 
 var
   i, StartIdx: Integer;
@@ -564,7 +588,7 @@ begin
     begin
       Name := SoftTypes[i].Name;
       // ScalarSize := SoftTypes[i].ScalarSize;
-      IsQuant := False;
+      IsQuant := SoftTypes[i].IsQuant;
       BlockElems := SoftTypes[i].BlockElems;
       BlockBytes := SoftTypes[i].BlockBytes;
       DequantPName := SoftTypes[i].DLLDec; // Vides = fallback Delphi forcé
@@ -575,6 +599,21 @@ begin
   GGML_TYPE_F8_E5M2 := FCount + 0;
   GGML_TYPE_F8_E4M3FN := FCount + 1;
   GGML_TYPE_F8_E5M2FN := FCount + 2;
+
+  GGML_TYPE_NVFP4_ST  := StartIdx + 3;
+  GGML_TYPE_MXFP4_ST  := StartIdx + 4;
+  GGML_TYPE_MXFP8_ST  := StartIdx + 5;
+
+  // Nouveau type personnalisé.
+ // GGML_TYPE_Q4_F := StartIdx + 6;
+  //GGML_TYPE_Q5_F := StartIdx + 7;
+  //GGML_TYPE_Q6_F := StartIdx + 8;
+  //GGML_TYPE_Q7_F := StartIdx + 9;
+ // GGML_TYPE_Q8_F := StartIdx + 10;
+  //GGML_TYPE_Q9_F := StartIdx + 11;
+  //GGML_TYPE_Q10_F := StartIdx + 12;
+
+
   FCount := FCount + Length(SoftTypes);
 end;
 
@@ -672,7 +711,10 @@ begin
   begin
     for i := 0 to FGGMLRegistry.FCount - 1 do
     begin
-      if (Assigned(FGGMLRegistry.FQuantRefProcs[i]) or Assigned(FGGMLRegistry.FQuantImplProcs[i]) )then // and Assigned(FGGMLRegistry.FDequantProcs[i]) ..
+      // Les types logiques de vue Safetensors ne sont pas des types de sortie GGUF.
+      //if GGML_IsViewType(i) then  Continue;
+      if (Assigned(FGGMLRegistry.FQuantRefProcs[i]) or Assigned(FGGMLRegistry.FQuantImplProcs[i]) )then
+      // and Assigned(FGGMLRegistry.FDequantProcs[i]) ..
       begin
         Result.Add(FGGMLRegistry.FConfigs[i].Name);
       end
@@ -680,6 +722,15 @@ begin
       begin // Pascal Impl
         if (GGMLTypePasImplExist[i]) then
           Result.Add(CDefaultGGMLTypeNames[i]);
+      end
+      else
+      begin
+        // Types logiciels ajoutés dynamiquement, par ex. Q6_X.
+        // On peut lister uniquement les types qu'on sait implémentés en Delphi.
+       { if SameText(FGGMLRegistry.FConfigs[i].Name, 'Q6_X') then
+          Result.Add(FGGMLRegistry.FConfigs[i].Name)
+        else if SameText(FGGMLRegistry.FConfigs[i].Name, 'Q6_F') then
+          Result.Add(FGGMLRegistry.FConfigs[i].Name);   }
       end;
     end;
   end;
@@ -714,6 +765,7 @@ begin
     Exit(-1);
   Result := -1;
   for i := 0 to FGGMLRegistry.FCount - 1 do
+  if Length(FGGMLRegistry.FConfigs[i].Name) > 2 then
     if SameText(FGGMLRegistry.FConfigs[i].Name, S) then
     begin
       Result := i;
@@ -785,32 +837,92 @@ function GGML_RowSize(VT: Integer; n: Int64): Int64;
 var
   QK, BS: Integer;
   Blocks: Int64;
+  VPB: Integer;
 begin
   if n < 0 then
     raise Exception.Create('GGML_RowSize: N < 0');
+  {if not Assigned(FGGMLRegistry) then
+    Exit(1);
+
+  if Assigned(GetRowSizeFunc) and (n > 0) and (VT >= 0) and (VT < GGMLTypeCountDLL) and (not GGML_IsSTType(VT)) then
+  begin
+    Result := Int64(GetRowSizeFunc(VT, n));
+    if Result > 0 then
+      Exit;
+  end;     }
+
   if not GGML_TypeIsQuant(VT) then
   begin
     Result := Int64(n * GGML_BlockBytes(VT));
     Exit;
   end;
+
   QK := GGML_BlockElems(VT);
   BS := GGML_BlockBytes(VT);
   if (BS <= 0) or (QK <= 0) then
     raise Exception.CreateFmt('GGML_RowSize: unsupported/unknown block size for %s', [GGMLTypeToStr(VT)]);
+
   Blocks := (n + QK - 1) div QK;
   Result := Blocks * BS;
 end;
 
+function GGML_ComputeSimBlocks(TypeOrg, TypeTgt: Integer; DoSim: Boolean;
+                             out SrcE, SrcBy, DstE, DstBy, PPC: Int64): Boolean;
+begin
+  Result := False;
+  if GGML_TypeIsQuant(TypeOrg) then
+  begin
+    SrcE := GGML_BlockElems(TypeOrg);
+    SrcBy := GGML_BlockBytes(TypeOrg);
+  end
+  else
+  begin
+    SrcE := 1;
+    SrcBy := GGML_BlockBytes(TypeOrg);
+  end;
+  if DoSim then
+  begin
+    if GGML_TypeIsQuant(TypeTgt) then
+    begin
+      DstE := GGML_BlockElems(TypeTgt);
+      DstBy := GGML_BlockBytes(TypeTgt);
+    end
+    else
+    begin
+      DstE := 1;
+      DstBy := GGML_BlockBytes(TypeTgt);
+    end;
+  end
+  else
+  begin
+    DstE := 1;
+    DstBy := 0;
+  end;
+  if (SrcE <= 0) or (DstE <= 0) or (SrcBy <= 0) then
+    Exit;
+  PPC := Lcm64(SrcE, DstE);
+  if PPC <= 0 then
+    Exit;
+  Result := True;
+end;
+
+//Dims[0] = Cols
+//Dims[1..] = Rows / batch / experts
 function GGML_TensorDataSize(VT: Integer; const Shape: array of Int64): Int64;
 var
   Cols, Rows, i: Int64;
 begin
   if Length(Shape) = 0 then
     Exit(0);
-  Cols := Shape[0]; // GGUF : dims stockées à l'envers -> [0] = longueur de ligne
+
+  Cols := Shape[0];
+  if Cols <= 0 then
+    Exit(0);
+
   Rows := 1;
   for i := 1 to High(Shape) do
     Rows := Rows * Shape[i];
+
   Result := Rows * GGML_RowSize(VT, Cols);
 end;
 
@@ -870,7 +982,7 @@ begin
   try
     for i := 0 to FCount - 1 do
     begin
-      if FConfigs[i].IsQuant then
+      if FConfigs[i].IsQuant and (not GGML_IsSTType(i)) then
       begin
         for p := 0 to Length(FConfigs[i].Presets) - 1 do
         begin
@@ -921,7 +1033,7 @@ end;
 
 function TGGMLRegistry.HasPresetSupport(AType: Integer): Boolean;
 begin
-  Result := (AType >= 0) and (AType < FCount) and FConfigs[AType].IsQuant
+  Result := (AType >= 0) and (AType < FCount) and FConfigs[AType].IsQuant and (not GGML_IsSTType(AType));
    { and not StartsText('F8_', FConfigs[AType].Name) } ;
 end;
 
@@ -946,6 +1058,42 @@ begin
   else
     Result := nil;
 end;
+
+
+function GGML_IsSTType(VT: Integer): Boolean; inline;
+begin
+  //if not Assigned(FGGMLRegistry) then Exit(False);
+  Result := (VT = GGML_TYPE_NVFP4_ST) or
+            (VT = GGML_TYPE_MXFP4_ST) or
+            (VT = GGML_TYPE_MXFP8_ST);
+end;
+
+function GGML_TypeHasOuterScale(VT: Integer): Boolean; inline;
+begin
+  Result := (VT = GGML_TYPE_NVFP4);   // MXFP4/FP8 n'ont PAS d'outer
+end;
+
+function GGML_STIsFP4(VT: Integer): Boolean; inline;
+begin
+  Result := (VT = GGML_TYPE_NVFP4_ST) or  (VT = GGML_TYPE_MXFP4_ST) ;
+end;
+
+function GGML_GgufTypeFromSTType(VT: Integer): Integer;
+begin
+  if (VT = GGML_TYPE_NVFP4_ST) then
+    Result := GGML_TYPE_NVFP4        // exact : packing des scales UE4M3 par bloc
+  else if (VT = GGML_TYPE_MXFP4_ST) then
+    Result := GGML_TYPE_MXFP4        // exact : packing de la scale E8M0 par bloc
+  else if (VT = GGML_TYPE_MXFP8_ST) then
+    Result := GGML_TYPE_Q8_0         // 'presque' : F8_E4M3 natif n'a PAS de scale de bloc.
+                                     //   La scale E8M0 (2^k) est fondue dans la scale fp16 de Q8_0
+                                     //   -> requant via TTensorReader (mode NoSim).
+  else
+    Result := VT;
+end;
+
+
+
 
 initialization
 

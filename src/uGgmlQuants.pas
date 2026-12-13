@@ -3,7 +3,7 @@
 interface
 
 uses
-  SysUtils, Classes, System.Threading, uGGMLTypes,  System.Diagnostics,
+  SysUtils, Classes, System.Threading, uGGMLTypes, System.Diagnostics,
   uGGMLConstants, uMath, uLog, uStrUtils;
 
 {$B-}
@@ -14,27 +14,59 @@ uses
 {$O+}
 {$ALIGN 8}
 
-
 type
   TPasQuantProc = procedure(pSrc: PSingle; Dest: PByte; n_row: Integer; qWeights: PSingle);
 
-// index [type, 0..5] ; 0 = Ref (via petit wrapper), 1..5 = Impl1..5    todo
-//const
-//  QP_PAS: array [0 .. 42, 0 .. 5] of TPasQuantProc = (
-//    { F32     } (nil, nil, nil, nil, nil, nil),
-//    { F16     } (nil, nil, nil, nil, nil, nil),
-//    { Q4_0    } (QuantQ4_0_RefW, QuantQ4_0_Impl1, QuantQ4_0_Impl2, QuantQ4_0_Impl3, QuantQ4_0_Impl4, QuantQ4_0_Impl5),
-//    { Q4_1    } (...),
-//    ...
-//    { Q4_K    } (QuantQ4_K_RefW, QuantQ4_K_Impl1W, QuantQ4_K_Impl2, QuantQ4_K_Impl3, QuantQ4_K_Impl4, QuantQ4_K_Impl5),
+  TQuantSlot = array[0..5] of TPasQuantProc;  // [Ref, Impl1..Impl5]
+
+//const    todo !
+//  CQuantTable: array [0 .. 43] of TQuantSlot = (
+    //              Ref            Impl1          Impl2          Impl3          Impl4          Impl5
+    { F32   }{  (    nil,            nil,           nil,           nil,           nil,           nil),
+    { F16   }{  (    nil,            nil,           nil,           nil,           nil,           nil),
+    { Q4_0  }{  (@QuantQ4_0_Ref,   @QuantQ4_0_Impl1, @QuantQ4_0_Impl2, @QuantQ4_0_Impl3, @QuantQ4_0_Impl4, @QuantQ4_0_Impl5),
+    { Q4_1  }{  (@QuantQ4_1_Ref,   @QuantQ4_1_Impl1, @QuantQ4_1_Impl2, @QuantQ4_1_Impl3, @QuantQ4_1_Impl4, @QuantQ4_1_Impl5),
+    // ... chaque type une ligne ...
+    { Q4_K  }{  (@QuantQ4_K_Ref,   @QuantQ4_K_Impl1, @QuantQ4_K_Impl2, @QuantQ4_K_Impl3, @QuantQ4_K_Impl4, @QuantQ4_K_Impl5),
+    // ...
 //  );
+
+{procedure QuantNative(src: PSingle; Dest: PByte; n: Int64; DstType, UseImpl: Integer);
+var
+  slot: Integer;
+  Proc: TPasQuantProc;
+begin
+  // UseImpl mapping: 0,1→Ref(0), 2→DLL(checked before), 3→1, 4→2, 5→3, 6→4, 7→5
+  if UseImpl < 3 then
+    slot := 0
+  else
+    slot := UseImpl - 2;
+  if (DstType < 0) or (DstType > High(CQuantTable)) then
+    raise Exception.CreateFmt('Quant: type %d hors table', [DstType]);
+  Proc := CQuantTable[DstType][slot];
+  if not Assigned(Proc) then
+    Proc := CQuantTable[DstType][0];  // fallback Ref
+  if not Assigned(Proc) then
+    raise Exception.CreateFmt('Quant: pas d'impl pour type %d slot %d', [DstType, slot]);
+  Proc(src, Dest, n, nil);
+end;   }
 
 
 // Formats entiers/floats standards
+
 procedure DequantF16(const Data: PByte; Dest: PSingle; n_row: Int64);
+
 procedure QuantF16(const src: PSingle; Dest: PByte; n_row: Int64);
+
 procedure DequantBF16(const Data: PByte; Dest: PSingle; n_row: Int64);
+
 procedure QuantBF16(const src: PSingle; Dest: PByte; n_row: Int64);
+
+{ Déquantifie un bloc source, vue ST incluse.
+  - Ne gère PAS l'outer scale par expert ici.
+  - ScalesBuf peut être nil pour les types non-ST.
+  - ScalesLen permet de vérifier les vues FP4/FP8 sans faire @TBytes[0] sur un tableau vide. }
+procedure DequantViewBlock(TypeOrg, RawType: Integer; SrcBuf, ScalesBuf: PByte; ScalesLen: Int64; Dest: PSingle; nElem: Integer; UseDLL: Boolean); inline;
 
 // ============================================================================
 // DISPATCHERS GÉNÉRIQUES & UTILITAIRES
@@ -43,11 +75,10 @@ procedure QuantBF16(const src: PSingle; Dest: PByte; n_row: Int64);
 procedure DeQuant(const Data: PByte; Dest: PSingle; n_row: Int64; SrcType: Integer; UseDLL: Boolean = False);
 
 // Routeur de quantisation : applique Ref ou Impl selon cfg.UseFImpl
-procedure Quant(const src: PSingle; Dest: PByte; n_row: Int64;  DstType: Integer; UseImpl: Integer = 2; RmseType: Integer = 3);
+procedure Quant(const src: PSingle; Dest: PByte; n_row: Int64; DstType: Integer; UseImpl: Integer = 2; RmseType: Integer = 3);
 
 // Convertisseur de tenseurs via espace intermédiaire F32
-function ConvertTensorData(const SrcData: TBytes; SrcType, DstType: Integer; Rows, Cols: Int64; out DstData: TBytes;
-  UseImpl: Integer = 2; RmseType: Integer = 3; OnProgress: TOnProgressEvent1 = nil): Boolean;
+function ConvertTensorData(const SrcData: TBytes; SrcType, DstType: Integer; Rows, Cols: Int64; out DstData: TBytes; UseImpl: Integer = 2; RmseType: Integer = 3; OnProgress: TOnProgressEvent1 = nil): Boolean;
 
 implementation
 
@@ -58,7 +89,7 @@ uses
   uGgmlQuantsIQ4nl, uGgmlQuantsIQ4_XS, uGgmlQuantsNVFP4, uGgmlQuantsMXFP4,
   uGgmlQuantsiq2_s, uGgmlQuantsiq3_s, uGgmlQuantsIQ2_XS, uGgmlQuantsIQ2_XXS,
   uGgmlQuantsIQ3_XXS, uGgmlQuantsiq1_S, uGgmlQuantsiq1_M, uGgmlQuantsIQGRIDs,
-  uGgmlQuantsTQ2; //
+  uGgmlQuantsTQ2, uFpScaleMeta; //
 
 procedure DequantF16(const Data: PByte; Dest: PSingle; n_row: Int64);
 var
@@ -92,7 +123,55 @@ begin
     PWord(Dest + (i * 2))^ := FP32ToBF16(src[i]);
 end;
 
-procedure DeQuant(const Data: PByte; Dest: PSingle; n_row: Int64;  SrcType: Integer; UseDLL: Boolean = False);
+procedure DequantViewBlock(TypeOrg, RawType: Integer; SrcBuf, ScalesBuf: PByte; ScalesLen: Int64; Dest: PSingle; nElem: Integer; UseDLL: Boolean);
+var
+  blk, need: Integer;
+begin
+  if nElem <= 0 then
+    Exit;
+
+  if Dest = nil then
+    Exit;
+
+  if SrcBuf = nil then
+    raise Exception.Create('DequantViewBlock: SrcBuf=nil');
+
+  { Vérification stricte des buffers de scales pour les vues ST. }
+  if GGML_IsSTType(TypeOrg) then
+  begin
+    blk := GGML_BlockElems(TypeOrg);
+    if blk <= 0 then
+      raise Exception.CreateFmt('DequantViewBlock: BlockElems invalide pour %s', [GGMLTypeToStr(TypeOrg)]);
+
+    need := nElem div blk;
+
+    if (need > 0) and ((ScalesBuf = nil) or (ScalesLen < need)) then
+      raise Exception.CreateFmt('DequantViewBlock: buffer de scales insuffisant pour %s : attendu %d, reçu %d', [GGMLTypeToStr(TypeOrg), need, ScalesLen]);
+  end;
+
+  if TypeOrg = GGML_TYPE_NVFP4_ST then
+  begin
+    DequantI8AsNVFP4(SrcBuf, ScalesBuf, Dest, nElem, 1.0);
+  end
+  else if TypeOrg = GGML_TYPE_MXFP4_ST then
+  begin
+    DequantI8AsMXFP4(SrcBuf, ScalesBuf, Dest, nElem, 1.0);
+  end
+  else if TypeOrg = GGML_TYPE_MXFP8_ST then
+  begin
+    Dequant(SrcBuf, Dest, nElem, RawType, UseDLL);
+    { IMPORTANT :
+      Dans le pipeline FULL, les scales sont lus localement pour le chunk courant.
+      Donc Local=True et Base=0. }
+    ApplyBlockE8M0Scale(Dest, nElem, 0, ScalesBuf, blk, True);
+  end
+  else
+  begin
+    Dequant(SrcBuf, Dest, nElem, RawType, UseDLL);
+  end;
+end;
+
+procedure DeQuant(const Data: PByte; Dest: PSingle; n_row: Int64; SrcType: Integer; UseDLL: Boolean = False);
 var
   Proc: TDequantProc;
 begin
@@ -100,20 +179,20 @@ begin
   // if SrcType = GGML_TYPE_Q8_K then  UseDLL := True;
 
   // 1. Tentative d'appel DLL optimisée (Si activée et type supporté)
-  if UseDLL and (SrcType <> GGML_TYPE_F32) and (SrcType <> GGML_TYPE_F16) and (SrcType <> GGML_TYPE_BF16) and
-    (SrcType < GGMLTypeCountDLL) then
+  if UseDLL and (SrcType <> GGML_TYPE_F32) and (SrcType <> GGML_TYPE_F16) and (SrcType <> GGML_TYPE_BF16) and (SrcType < GGMLTypeCountDLL) then
   begin
     Proc := GetDequantProc(SrcType);
     if Assigned(Proc) then
     begin
       Proc(Data, Dest, n_row);
       Exit; // Succès, on sort prématurément
-    end else
+    end
+    else
     begin
      // LogMsg('DLL non chargée -> fallback Delphi', lvWarn);
-     if LogIsOn(lvWarn) then
-     if LogOnce(FOnceDeq, 'DQ'+IntToStr(SrcType)) then
-      LogW('DQ-NODLL: ' + IntToStr(SrcType) + Format(' [DEQUANT] no DLL routine for %s -> native Delphi path (slower)', [GGMLTypeToStr(SrcType)]), []);
+      if LogIsOn(lvWarn) then
+        if LogOnce(FOnceDeq, 'DQ' + IntToStr(SrcType)) then
+          LogW('DQ-NODLL: ' + IntToStr(SrcType) + Format(' [DEQUANT] no DLL routine for %s -> native Delphi path (slower)', [GGMLTypeToStr(SrcType)]), []);
     end;
   end;
 
@@ -153,6 +232,7 @@ begin
     GGML_TYPE_Q5_K:
       DequantQ5_K(Data, Dest, n_row);
     GGML_TYPE_Q6_K:
+      //DequantQ6_0(Data, Dest, n_row);
       DequantQ6_K(Data, Dest, n_row);
     GGML_TYPE_Q8_K:
       DequantQ8_K(Data, Dest, n_row);
@@ -208,7 +288,7 @@ begin
     GGML_TYPE_F64:
       DequantF64(Data, Dest, n_row);
   else
-    // Types FP8 / futurs formats (NVFP4, etc.)
+    // Types logiciels / personnalisés
     if SrcType = GGML_TYPE_F8_E5M2 then
       DequantFP8_E5M2(Data, Dest, n_row)
     else if SrcType = GGML_TYPE_F8_E4M3FN then
@@ -223,10 +303,10 @@ end;
 // NULL n'est permis que la ou le C ne l'asserte pas
 function DllAcceptsNullWeights(t: TGGMLType): Boolean;
 begin
-  Result := (t = GGML_TYPE_IQ1_M) or (t in [GGML_TYPE_Q4_0 .. GGML_TYPE_Q8_K]); // + Q4_0..a verifier
+  Result := (t = GGML_TYPE_IQ1_M) or (t in [GGML_TYPE_Q4_0..GGML_TYPE_Q8_K]); // + Q4_0..a verifier
 end;
 
-procedure Quant(const src: PSingle; Dest: PByte; n_row: Int64;  DstType: Integer; UseImpl: Integer = 2; RmseType: Integer = 3);
+procedure Quant(const src: PSingle; Dest: PByte; n_row: Int64; DstType: Integer; UseImpl: Integer = 2; RmseType: Integer = 3);
 var
   ProcRef: TQuantRefProc;
   ProcImpl: TQuantImplProc;
@@ -243,18 +323,16 @@ begin
   // if DstType = GGML_TYPE_IQ4_NL then UseDLL := True;
   // if DstType = GGML_TYPE_Q8_K then   UseDLL := True;
 
-
   // UseDLL := UseDLL or (not(DstType in [GGML_TYPE_Q4_0 .. GGML_TYPE_Q8_K]));
   // UseDLL := UseDLL or (not(DstType in [GGML_TYPE_Q4_0 .. GGML_TYPE_Q8_K]) and (DstType <> GGML_TYPE_IQ4_NL) and
   // (DstType <> GGML_TYPE_IQ4_XS) and (DstType <> GGML_TYPE_MXFP4) and (DstType <> GGML_TYPE_NVFP4) and
   // (DstType <> GGML_TYPE_Q1_0) and (DstType <> GGML_TYPE_Q2_0));
 
-  if UseDLL and (DstType <> GGML_TYPE_F32) and (DstType <> GGML_TYPE_F16) and (DstType <> GGML_TYPE_BF16) and
-    (DstType < GGMLTypeCountDLL) then
+  if UseDLL and (DstType <> GGML_TYPE_F32) and (DstType <> GGML_TYPE_F16) and (DstType <> GGML_TYPE_BF16) and (DstType < GGMLTypeCountDLL) then
   begin
     ProcRef := GetQuantRefProc(DstType);
     ProcImpl := GetQuantImplProc(DstType);
-    if ( Assigned(ProcRef) and (UseImpl = 0)) or ( Assigned(ProcImpl) and (UseImpl = 2)) then
+    if (Assigned(ProcRef) and (UseImpl = 0)) or (Assigned(ProcImpl) and (UseImpl = 2)) then
     begin
       try
         if (Assigned(ProcRef) and (UseImpl = 0)) then
@@ -298,10 +376,12 @@ begin
           raise Exception.Create('ERREUR DLL Quant: ' + E.Message);
         end;
       end;
-    end else begin
-    if LogIsOn(lvWarn) then
-    if LogOnce(FOnceDeq, 'Q'+IntToStr(DstType)) then
-      LogW('Q-NODLL: ' + IntToStr(DstType) + Format('[QUANT] DLL path requested but no routine for %s -> Delphi implementation (bit-exactness vs llama.cpp not guaranteed)', [GGMLTypeToStr(DstType)]), []);
+    end
+    else
+    begin
+      if LogIsOn(lvWarn) then
+        if LogOnce(FOnceDeq, 'Q' + IntToStr(DstType)) then
+          LogW('Q-NODLL: ' + IntToStr(DstType) + Format('[QUANT] DLL path requested but no routine for %s -> Delphi implementation (bit-exactness vs llama.cpp not guaranteed)', [GGMLTypeToStr(DstType)]), []);
     end;
   end;
 
@@ -412,6 +492,16 @@ begin
       else
         QuantQ8_0_Ref(src, Dest, n_row);
 
+    GGML_TYPE_Q8_1:
+      if UseFImpl = QP_PROF_IMPL1 then
+        QuantQ8_1_Impl1(src, Dest, n_row)
+      else if UseFImpl = QP_PROF_IMPL2 then
+        QuantQ8_1_Impl2(src, Dest, n_row)
+      else if UseFImpl = QP_PROF_IMPL3 then
+        QuantQ8_1_Impl3(src, Dest, n_row)
+      else
+        QuantQ8_1_Ref(src, Dest, n_row);
+
     GGML_TYPE_Q2_K:
       if UseFImpl = QP_PROF_IMPL1 then
         QuantQ2_K_Impl1(src, Dest, n_row)
@@ -481,6 +571,9 @@ begin
         QuantQ6_K_Impl5(src, Dest, n_row)
       else
         QuantQ6_K_Ref(src, Dest, n_row);
+        //QuantQ6_0_Ref(src, Dest, n_row);
+        //QuantQ6X(src, Dest, n_row);
+
 
     GGML_TYPE_Q8_K:
       if UseFImpl = QP_PROF_IMPL1 then
@@ -746,13 +839,12 @@ begin
   end;
 end;
 
-function ConvertTensorData(const SrcData: TBytes; SrcType, DstType: Integer; Rows, Cols: Int64; out DstData: TBytes;
-  UseImpl: Integer = 2; RmseType: Integer = 3; OnProgress: TOnProgressEvent1 = nil): Boolean;
+function ConvertTensorData(const SrcData: TBytes; SrcType, DstType: Integer; Rows, Cols: Int64; out DstData: TBytes; UseImpl: Integer = 2; RmseType: Integer = 3; OnProgress: TOnProgressEvent1 = nil): Boolean;
 var
   F32Buf: array of Single;
-  ProcRef : TQuantRefProc;
-  ProcImpl : TQuantImplProc;
-  NumChunks,QK, BS, Blocks, BytesSize: Integer;
+  ProcRef: TQuantRefProc;
+  ProcImpl: TQuantImplProc;
+  NumChunks, QK, BS, Blocks, BytesSize: Integer;
   ProcCount: Integer;
   UseDLL: Boolean;
   ActualChunkSize: Int64;
@@ -760,6 +852,8 @@ var
   SW: TStopwatch;
 begin
   Result := False;
+  if GGML_IsSTType(SrcType) or GGML_IsSTType(DstType) then
+    raise Exception.CreateFmt('ConvertTensorData: les vues *_ST sont traitees par uGGUFWriter/TTensorReader (%s->%s)', [GGMLTypeToStr(SrcType), GGMLTypeToStr(DstType)]);
   SW := TStopwatch.StartNew;
   try
     if (Cols <= 0) or (Length(SrcData) = 0) then
@@ -821,7 +915,7 @@ begin
     // Quantisation parallèle par chunks
     // Chaque thread travaille sur une plage.
     // F32Buf est en READ-ONLY. DstData est écrit sur des offsets calculés à l'avance.
-    TParallel.For(0, NumChunks - 1,
+    TParallel.for (0, NumChunks - 1,
       procedure(chunkIdx: Integer)
       var
         Start, EndIdx, ChunkSize, NBlocks: Int64;
@@ -863,3 +957,4 @@ begin
 end;
 
 end.
+

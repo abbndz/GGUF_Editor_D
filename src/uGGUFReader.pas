@@ -3,8 +3,9 @@
 interface
 
 uses
-  Classes, SysUtils, Contnrs, System.Diagnostics, System.IOUtils,
-  uMMAPReader, uBinIO, uGGUFModel, uGGUFTypes, uGGMLTypes, uStrUtils, uLangManager, uLog;
+  Classes, SysUtils, Contnrs, System.Diagnostics, System.IOUtils,//
+  uGGMLConstants, uMMAPReader, uBinIO, uGGUFModel, uGGUFTypes, uGGMLTypes,//
+  uStrUtils, uLangManager, uLog;
 // IfThen : StrUtils,
 
 type

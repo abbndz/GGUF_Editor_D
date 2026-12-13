@@ -1,5 +1,35 @@
 ﻿unit uGgmlQuantsNVFP4;
 
+{
+┌─────────────────────────────────────────────────────────────────┐
+│  Safetensors (PyTorch ModelOpt)                                 │
+│  ┌──────────────────────┐  ┌─────────────────────────────────┐  │
+│  │ w13_weight (U8/I8)   │  │ w13_weight_scale (F8_E4M3/U8)   │  │
+│  │ 2 nibbles/octet      │  │ 1 octet / 16 (NVFP4)            │  │
+│  │ pair-interleaved     │  │ 1 octet / 32 (MXFP4)            │  │
+│  └──────────┬───────────┘  └───────────────┬─────────────────┘  │
+│             │   DetectSafeView             │                    │
+│             ▼                              ▼                    │
+│  TGGUFTensorInfo: TensorTypeOrg = NVFP4_ST                      │
+│                   STScalesBlkFileName + STScalesBlkBaseOffs     │
+│                   TensorTypeST = I8 / F8_E4M3                   │
+└─────────────┬───────────────────────────────────────────────────┘
+              │
+     ┌────────▼───────────────────────────────┐
+     │  CanWriteSafeViewExactly ?             │
+     └───┬───────────────────────┬────────────┘
+        YES (exact)            NO (requant → Q8_0 etc.)
+         │                       │
+         ▼                       ▼
+  Raw TTensorReader       NoSim TTensorReader
+  FSrcBuf + scales        FF32 = valeur réelle
+         │                       │
+         ▼                       ▼
+  Convert*_ST_To_*_Bulk   Quant(FF32 → GGML block)
+  (repack octets,         (les scales UE4M3/E8M0
+   nibble interleave)      sont dans le GGML block)
+}
+
 interface
 
 uses
@@ -13,10 +43,6 @@ uses
 {$ALIGN 8}
 
 const
-  QK_NV4 = 64;
-  QK_NV4_SUB = 16;
-  QK_NV4_SUBH = 8;
-
   // $7F -> 480 ; passez a $7E (448) si le C sature la (0x7F = NaN en E4M3)
   // UE4M3_MAX_CODE = $7F;
   // 0x7F est un NaN en E4M3 : max fini = 0x7E = 448 (GGML_UE4M3_MAX)
@@ -25,12 +51,15 @@ const
   NV4_MAX = 6.0;
 
 type
-  TGridFP4 = array [0 .. 15] of Single;
-  TWeights = array [0 .. QK_NV4_SUB - 1] of Single;
-  TQuants16 = array [0 .. QK_NV4_SUB - 1] of Byte;
+  TGridFP4 = array [0 .. QK_NVFP4_SUB- 1] of Single;
+  TWeights = array [0 .. QK_NVFP4_SUB - 1] of Single;
+  TQuants16 = array [0 .. QK_NVFP4_SUB - 1] of Byte;
 
   // Déquantisation NVFP4 (format NVIDIA déterministe, pas de preset)
 procedure DequantNVFP4(const Data: PByte; Dest: PSingle; n_row: Integer);
+
+procedure DequantI8AsNVFP4(const pData, pScales: PByte; Dest: PSingle;
+  nElem: Integer; OuterScale: Single);
 
 // Quantisation NVFP4 (référence déterministe - identique au C quantize_row_nvfp4_ref)
 // ue = round_ue4m3(amax/6) ; d = ue4m3(ue) ; qs = best_index_fp4(x, d)
@@ -50,21 +79,9 @@ procedure QuantNVFP4_Impl5(pSrc: PSingle; Dest: PByte; n_row: Integer; qWeights:
 
 implementation
 
-function UE4M3ToFP32o(const B: Byte): Single;
-var
-  I: Integer;
-begin
-  if (B and $78) = 0 then // E = 0 : sous-normal  m * 2^-9
-    Result := (B and $07) * 0.001953125
-  else
-  begin
-    // normal : 2^(e4-7) * (1 + m/8)  ->  champ expo FP32 = e4 + 120
-    I := ((B shr 3) + 120) shl 23 or ((B and $07) shl 20);
-    Move(I, Result, SizeOf(Result)); // bit-exact, 0 FP division
-  end;
-end;
+uses uFpScaleMeta;
 
-function UE4M3ToFP32(const B: Byte): Single;
+function UE4M3ToFP32(B: Byte): Single;
 var
   I, bb: Cardinal;
 begin
@@ -174,21 +191,72 @@ var
 begin
   nb := n_row div QK_NVFP4;
   pBlock := PBlockNVFP4(Data);
+
   for ib := 0 to nb - 1 do
   begin
     for S := 0 to 3 do
     begin
       d := UE4M3ToFP32(pBlock^.d[S]);
-      for j := 0 to QK_NV4_SUB div 2 - 1 do
+     { if FP4_PAIR_INTERLEAVE then
       begin
-        Dest[S * QK_NV4_SUB + j] := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] and $0F] * d;
-        Dest[S * QK_NV4_SUB + j + QK_NV4_SUBH] := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] shr 4] * d;
-      end;
+        for j := 0 to QK_NV4_SUBH - 1 do
+        begin
+          Dest[S * QK_NVFP4_SUB + 2 * j]     := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] and $0F] * d;
+          Dest[S * QK_NVFP4_SUB + 2 * j + 1] := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] shr 4] * d;
+        end;
+      end
+      else
+      begin   }
+        for j := 0 to QK_NV4_SUBH - 1 do
+        begin
+          Dest[S * QK_NVFP4_SUB + j]         := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] and $0F] * d;
+          Dest[S * QK_NVFP4_SUB + j + QK_NV4_SUBH] := kvalues_mxfp4[pBlock^.qs[S * QK_NV4_SUBH + j] shr 4] * d;
+        end;
+      //end;
     end;
     Inc(Dest, QK_NVFP4);
     Inc(pBlock);
   end;
 end;
+
+
+procedure DequantI8AsNVFP4(const pData, pScales: PByte; Dest: PSingle; nElem: Integer; OuterScale: Single);
+var
+  i, j, base, half: Integer;
+  b: Byte;
+  d: Single;
+begin
+  DequantI8AsFP4(pData, pScales, Dest, nElem, FP4_BLOCK, UE4M3ToFP32, OuterScale);
+ { if (nElem <= 0) then Exit;
+  if (nElem mod FP4_BLOCK) <> 0 then
+  begin
+    nElem := (nElem div FP4_BLOCK) * FP4_BLOCK;   // troncature propre sur un bloc complet
+    if nElem <= 0 then Exit;
+  end;
+  half := FP4_BLOCK div 2;
+  for i := 0 to (nElem div FP4_BLOCK) - 1 do
+  begin
+    d := UE4M3ToFP32(pScales[i]) * outerScale;
+    base := i * FP4_BLOCK;
+    if FP4_PAIR_INTERLEAVE then
+      // octet j = [elem 2*j (low), elem 2*j+1 (high)]
+      for j := 0 to half - 1 do
+      begin
+        b := pData[i * half + j];
+        Dest[base + 2 * j]     := kvalues_mxfp4[b and $0F] * d;
+        Dest[base + 2 * j + 1] := kvalues_mxfp4[b shr 4] * d;
+      end
+    else
+      // octet j = [elem j (low), elem j+half (high)]   <-- half, PAS 8 (bug MXFP4/32)
+      for j := 0 to half - 1 do
+      begin
+        b := pData[i * half + j];
+        Dest[base + j]         := kvalues_mxfp4[b and $0F] * d;
+        Dest[base + j + half]  := kvalues_mxfp4[b shr 4] * d;
+      end;
+  end;   }
+end;
+
 
 procedure QuantNVFP4_Ref(pSrc: PSingle; Dest: PByte; n_row: Integer);
 var
@@ -197,16 +265,16 @@ var
   amax, v: Single;
   G: TGridFP4;
 begin
-  nb := n_row div QK_NV4;
+  nb := n_row div QK_NVFP4;
   pBlock := PBlockNVFP4(Dest);
   for ib := 0 to nb - 1 do
   begin
     for S := 0 to 3 do
     begin
       amax := 0.0;
-      for j := 0 to QK_NV4_SUB - 1 do
+      for j := 0 to QK_NVFP4_SUB - 1 do
       begin
-        v := Abs(pSrc[S * QK_NV4_SUB + j]);
+        v := Abs(pSrc[S * QK_NVFP4_SUB + j]);
         if v > amax then
           amax := v;
       end;
@@ -214,11 +282,17 @@ begin
       pBlock^.d[S] := FP32ToUE4M3(amax / NV4_MAX);
       MakeGrid(UE4M3ToFP32(pBlock^.d[S]), G); // d = 0 => G[i]=0 => tous les nibbles a 0 (comme le C)
 
+      {if FP4_PAIR_INTERLEAVE then
+        for j := 0 to QK_NV4_SUBH - 1 do
+          pBlock^.qs[S * QK_NV4_SUBH + j] := BestIndexGrid(G, pSrc[S * QK_NVFP4_SUB + 2 * j]) or //
+                                 (BestIndexGrid(G, pSrc[S * QK_NVFP4_SUB + 2 * j + 1]) shl 4)
+      else   }
       for j := 0 to QK_NV4_SUBH - 1 do
-        pBlock^.qs[S * QK_NV4_SUBH + j] := BestIndexGrid(G, pSrc[S * QK_NV4_SUB + j]) or
-          (BestIndexGrid(G, pSrc[S * QK_NV4_SUB + j + QK_NV4_SUBH]) shl 4);
+        pBlock^.qs[S * QK_NV4_SUBH + j] := BestIndexGrid(G, pSrc[S * QK_NVFP4_SUB + j]) or  //
+          (BestIndexGrid(G, pSrc[S * QK_NVFP4_SUB + j + QK_NV4_SUBH]) shl 4);
+
     end;
-    Inc(pSrc, QK_NV4);
+    Inc(pSrc, QK_NVFP4);
     Inc(pBlock);
   end;
 end;
@@ -234,7 +308,7 @@ begin
   d := UE4M3ToFP32(ue);
   MakeGrid(d, G);
   Result := 0.0;
-  for j := 0 to QK_NV4_SUB - 1 do
+  for j := 0 to QK_NVFP4_SUB - 1 do
   begin
     L[j] := Byte(BestIndexGrid(G, x[j]));
     E := G[L[j]] - x[j];
@@ -257,29 +331,29 @@ var
 begin
   cfgNV := cfg.ggmlReg.GetPPreset(GGML_TYPE_NVFP4, iQk);
   RmseType := cfgNV.RmseType;
-  ntry := cfgNV.Nstep; // desormais : amplitude en CODES UE4M3 (pas en x2)
+  ntry := cfgNV.Nstep;
   if ntry < 0 then
     ntry := 0;
-  if ntry > 8 then
-    ntry := 8; // +-8 codes ~ +-100 % d'echelle : au-dela, inutile
+  //if ntry > 8 then  ntry := 8; // +-8 codes ~ +-100 % d'echelle : au-dela, inutile
+  if ntry > 64 then  ntry := 64;
   if (RmseType < 1) or (RmseType > 4) then
     RmseType := 1; // 0 = poids nuls -> interdit
   pBlock := PBlockNVFP4(Dest);
-  nb := n_row div QK_NV4;
+  nb := n_row div QK_NVFP4;
   for ib := 0 to nb - 1 do
   begin
     // sigma2 sur le bloc de 64 (convention ggml : super-bloc), pas sur 16
     sum2 := 0.0;
-    for j := 0 to QK_NV4 - 1 do
+    for j := 0 to QK_NVFP4 - 1 do
       sum2 := sum2 + Sqr(pSrc[j]);
-    sigma2 := 2.0 * sum2 / QK_NV4;
+    sigma2 := 2.0 * sum2 / QK_NVFP4;
 
     for S := 0 to 3 do
     begin
-      px := @pSrc[S * QK_NV4_SUB];
+      px := @pSrc[S * QK_NVFP4_SUB];
 
       amax := 0.0;
-      for j := 0 to QK_NV4_SUB - 1 do
+      for j := 0 to QK_NVFP4_SUB - 1 do
       begin
         v := Abs(px[j]);
         if v > amax then
@@ -294,10 +368,10 @@ begin
       end;
 
       // Poids : convention ggml -> qw*sqrt(sigma2+x^2) si qw, sinon pondération brute
-      for j := 0 to QK_NV4_SUB - 1 do
+      for j := 0 to QK_NVFP4_SUB - 1 do
       begin
         if qWeights <> nil then
-          w := qWeights[S * QK_NV4_SUB + j] * Sqrt(sigma2 + Sqr(px[j]))
+          w := qWeights[S * QK_NVFP4_SUB + j] * Sqrt(sigma2 + Sqr(px[j]))
         else
           case RmseType of
             1:
@@ -337,20 +411,25 @@ begin
       end;
 
       pBlock^.d[S] := Byte(ue_best);
+
+      {if FP4_PAIR_INTERLEAVE then
+        for j := 0 to QK_NV4_SUBH - 1 do
+          pBlock^.qs[S * QK_NV4_SUBH + j] := Lbest[2 * j] or (Lbest[2 * j + 1] shl 4)
+      else }
       for j := 0 to QK_NV4_SUBH - 1 do
         pBlock^.qs[S * QK_NV4_SUBH + j] := Lbest[j] or (Lbest[j + QK_NV4_SUBH] shl 4);
     end;
 
-    Inc(pSrc, QK_NV4);
+    Inc(pSrc, QK_NVFP4);
     Inc(pBlock);
     if qWeights <> nil then
-      Inc(qWeights, QK_NV4);
+      Inc(qWeights, QK_NVFP4);
   end;
 end;
 
 procedure QuantNVFP4_Impl2(pSrc: PSingle; Dest: PByte; n_row: Integer; qWeights: PSingle = nil);
 begin
-  QuantNVFP4_Impl1(pSrc, Dest, n_row, qWeights, QP_PROF_IMPL3);
+  QuantNVFP4_Impl1(pSrc, Dest, n_row, qWeights, QP_PROF_IMPL2);
 end;
 
 procedure QuantNVFP4_Impl3(pSrc: PSingle; Dest: PByte; n_row: Integer; qWeights: PSingle = nil);

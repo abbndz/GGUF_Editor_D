@@ -3,7 +3,7 @@
 { ============================================================================
   GRAPHE  --  modele "JOB" (aucun acces VCL dans l'ouvrier)
   ----------------------------------------------------------------------------
-  RefreshChart (VCL thread)  : lit cfg + VCL, CLONE les tenseurs, construit le
+  RefreshChart (VCL thread)  : lit cfg + VCL, lit les tenseurs, construit le
                                TChartJob (jeton FRenderGen), demarre 1 thread.
   Ouvrier                    : TWalkPlan + TTensorReader + RunPlan uniquement.
                                -> TPlotBuf / TMarkBuf / TSeriesStats / stats diff
@@ -89,7 +89,8 @@ type
     RmseIdx: Integer;
     // copie de cfg : l'ouvrier ne lit JAMAIS cfg
     NumBins, PtsPerBin, MinXRange: Integer;
-    VFPScale, DiffAmp: Double;
+    UserFP_Scale : Single;
+    DiffAmp: Double;
     Stats: TDiffStats;
     StatsValid: Boolean;
     ElapsedMs: Int64;
@@ -115,7 +116,7 @@ function Plan_TotalHint(Job: TChartJob; ARange: Int64; ALOD: Boolean): Int64; fo
 
 implementation
 
-uses uViewTensors, uEditTensors;
+uses uViewTensors, uEditTensors, uFpScaleMeta;
 
 { ---------------- TLegendInfo ---------------- }
 
@@ -249,7 +250,7 @@ end;
 
 destructor TChartLine.Destroy;
 begin
-  Src.Free;
+  //Src.Free;
   Buf.Free;
   Outliers.Free;
   inherited;
@@ -260,7 +261,7 @@ begin
   Lines := TObjectList<TChartLine>.Create(True);
   Blocks := TMarkBuf.Create;
   FillChar(Stats, SizeOf(Stats), 0);
-  VFPScale := 1.0;
+  UserFP_Scale := 1.0;
   DiffAmp := 1.0;
 end;
 
@@ -319,7 +320,9 @@ begin
     Exit;
 
   S := uMath.Max(0, Ln.S);
+  //E := uMath.Min(Ln.Src.TotElems - 1, Ln.E);
   E := uMath.Min(Ln.Src.TotElems - 1, Ln.E);
+
   Ln.S := S;
   Ln.E := E;
   if E < S then
@@ -334,7 +337,7 @@ begin
       //Ln.ErrMsg := R.ErrText;
       Exit;
     end;
-    R.SetOutScale(Job.VFPScale);
+    R.SetOutScale(Job.UserFP_Scale);
 
     Plan := BuildPlan(S, E, LOD, Job.NumBins, Job.PtsPerBin);
     try
@@ -457,8 +460,8 @@ begin
     if not AlignMaxBE([R1, R2], IfThen1(LOD, Int64(CLOD_CHUNK_MIN), Int64(CREAD_CHUNK_ELEMS))) then
       Exit;
     //if not AlignMaxBE([R1, R2], 0) then  begin  Exit;   end;
-    R1.SetOutScale(Job.VFPScale);
-    R2.SetOutScale(Job.VFPScale);
+    R1.SetOutScale(Job.UserFP_Scale);
+    R2.SetOutScale(Job.UserFP_Scale);
 
     L1.Buf.EnsureCapacity(Plan_TotalHint(Job, Range, LOD));
     L2.Buf.EnsureCapacity(Plan_TotalHint(Job, Range, LOD));
@@ -534,25 +537,63 @@ begin
       // 'FVT.ChartDiffLogA',Acc.MinVal2, Acc.MaxVal2,  | V2:[%.4f..%.4f]
         if LogIsOn(lvNotice) then
            LogN(
-          '[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%.6f RMS=%.6f MAE=%.6f Mean=%.6f WRel=%.4f | V1:[%.4f..%.4f] | %s',  //
+          //'[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%.6f RMS=%.6f MAE=%.6f Mean=%.6f WRel=%.4f | V1:[%.4f..%.4f] | %s',  //
+          '[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%s RMS=%s MAE=%s Mean=%s WRel=%s | V1:[%s .. %s] | %s',//
           [Job.ImplLabel, Job.RmseIdx, IfThen1(LOD, '/L', '/Z'),  //
            FormatTensorLogInfo(L1.Src), FormatTensorSrcSizeType(L2.Src),  //
-           S, E, Acc.Count, Acc.WRMSE, Acc.RMS, Acc.MAE, Acc.Mean, Acc.WRMSERel,   //
-           Acc.MinVal1, Acc.MaxVal1, FormatDurationMs(Job.ElapsedMs)])
+           //S, E, Acc.Count, Acc.WRMSE, Acc.RMS, Acc.MAE, Acc.Mean, Acc.WRMSERel,   //
+           S, E, Acc.Count, FormatFloat6f(Acc.WRMSE), FormatFloat6f(Acc.RMS), FormatFloat6f(Acc.MAE), FormatFloat4f(Acc.Mean), FormatFloat4f(Acc.WRMSERel),  //
+           FormatFloat4f(Acc.MinVal1), FormatFloat4f(Acc.MaxVal1),  FormatDurationMs(Job.ElapsedMs)])
       else // 'FVT.ChartDiffLogB',Acc.MinVal2, Acc.MaxVal2,  V2:[%.4f..%.4f] |
         if LogIsOn(lvNotice) then
            LogN(
-          '[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%.6f | RMS=%.6f MAE=%.6f Mean=%.6f WRel=%.4f | V1:[%.4f..%.4f] | %s',//
+          //'[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%.6f | RMS=%.6f MAE=%.6f Mean=%.6f WRel=%.4f | V1:[%.4f..%.4f] | %s',//
+          '[%s-R%d%s] %s vs %s | P:[%d..%d] | E:%d | WRMSE=%s RMS=%s MAE=%s Mean=%s WRel=%s | V1:[%s .. %s] | %s',//
           [Job.ImplLabel, Job.RmseIdx, IfThen1(LOD, '/L', '/Z'), //
            FormatTensorLogInfo(L1.Src), FormatTensorLogInfo(L2.Src),//
-           S, E, Acc.Count, Acc.WRMSE, Acc.RMS, Acc.MAE, Acc.Mean, Acc.WRMSERel,  //
-           Acc.MinVal1, Acc.MaxVal1,  FormatDurationMs(Job.ElapsedMs)]);
+           // S, E, Acc.Count, Acc.WRMSE, Acc.RMS, Acc.MAE, Acc.Mean, Acc.WRMSERel,  //
+           S, E, Acc.Count, FormatFloat6f(Acc.WRMSE), FormatFloat6f(Acc.RMS), FormatFloat6f(Acc.MAE), FormatFloat4f(Acc.Mean), FormatFloat4f(Acc.WRMSERel),  //
+           FormatFloat4f(Acc.MinVal1), FormatFloat4f(Acc.MaxVal1),  FormatDurationMs(Job.ElapsedMs)]);
     end
     else  // 'Diff : aucune donnee valide (%.2f ms)'
       if LogIsOn(lvInfo) then
            LogI(mLang.gMsgFmt('FVT.DiffNoDataLog', [FormatDurationMs(Job.ElapsedMs)]));
   end;
 end;
+
+
+//  DEBUG GRAPHE : log des 32 premières valeurs de chaque tenseur affiché
+procedure LogPlotBufHead(const ATitle: string; Buf: TPlotBuf; AMax: Integer);
+var
+  i, n: Integer;
+  S: string;
+begin
+  if not LogIsOn(lvTrace) then
+    Exit;
+
+  if (Buf = nil) or Buf.IsEmpty then
+    Exit;
+
+  n := Buf.N;
+  if n > AMax then
+    n := AMax;
+
+  S := Format('[GRAPH-PLOT] %s | count=%d | first=%d vals:', [ATitle, Buf.N, n]);
+
+  for i := 0 to n - 1 do
+  begin
+    if IsNaN(Buf.Y[i]) then
+      S := S + ' NaN'
+    else if IsInfinite(Buf.Y[i]) then
+      S := S + ' Inf'
+    else
+      //S := S + Format(' %.9g', [Buf.Y[i]]);
+      S := S + ' ' + FormatFloat6f(Buf.Y[i]);
+  end;
+
+  LogI('%s', [S]);
+end;
+
 
 
 procedure ChartApplyJob(Job: TChartJob);
@@ -618,6 +659,12 @@ begin
           end;
         end;
 
+        // log des 32 premières valeurs de chaque tenseur affiché
+        if LogIsOn(lvInfo) then
+            for k := 0 to Job.Lines.Count - 1 do
+              if (Job.Lines[k] <> nil) then
+                LogPlotBufHead(Job.Lines[k].Title, Job.Lines[k].Buf, 32);
+
         // marqueurs PAR LIGNE (option 8), dessines par-dessus les courbes
         for k := 0 to Job.Lines.Count - 1 do
         begin
@@ -671,12 +718,18 @@ begin
       end
       else
       begin
-        // option 9 : stats de la serie de reference (la plus peuplee)
+        // stats de la serie de reference (la plus peuplee)
         Best := nil;
         for k := 0 to Job.Lines.Count - 1 do
-          if (Best = nil) or (Job.Lines[k].Stats.N > Best.Stats.N) then
-            if Job.Lines[k].Src <> nil then
-              Best := Job.Lines[k];
+        begin
+          if Job.Lines[k].Src = nil then
+            Continue;
+          if (Best = nil) then
+            Best := Job.Lines[k];
+          if (Job.Lines[k].Stats.N > Best.Stats.N) then
+            Best := Job.Lines[k];
+        end;
+
         if Best <> nil then
         begin
           if (frmViewTensors.stBar1 <> nil) and (frmViewTensors.stBar1.Panels.Count > 0) then
@@ -721,12 +774,14 @@ end;
 procedure DoUpDateGlobalStartEndIdx(ForceFullRange: Boolean; var SelectedTensors: TList);
 var
   i: Integer;
+  TotElems : Int64;
 begin
   frmViewTensors.FGlobalMaxElems := 0;
   for i := 0 to frmViewTensors.ChListBoxTensors.Count - 1 do
     if frmViewTensors.ChListBoxTensors.Checked[i] then
     begin
-      frmViewTensors.FGlobalMaxElems := uMath.Max(frmViewTensors.FGlobalMaxElems, TGGUFTensorInfo(frmViewTensors.ChListBoxTensors.Items.Objects[i]).TotElems);
+      TotElems := TGGUFTensorInfo(frmViewTensors.ChListBoxTensors.Items.Objects[i]).TotElems;
+      frmViewTensors.FGlobalMaxElems := uMath.Max(frmViewTensors.FGlobalMaxElems, TotElems);
       SelectedTensors.Add(frmViewTensors.ChListBoxTensors.Items.Objects[i]);
     end;
 
@@ -775,7 +830,7 @@ begin
     Job.NumBins   := ClampInt(cfg.TVNumBins, 32, 16384);
     Job.PtsPerBin := ClampInt(cfg.TVPtsPerBin, 2, 2048);
     Job.MinXRange := cfg.MinXAxisRang;
-    Job.VFPScale := cfg.VFP_Scale;
+    Job.UserFP_Scale := cfg.UserFP_Scale;
     Job.DiffAmp := cfg.DiffAmplificationFactor;
     Job.ShowBlocks := cfg.bShowBlockS;
     Job.ShowOutliers := cfg.bShowOutlierS;
@@ -829,6 +884,8 @@ begin
             T0 := T1; T1 := T2; T2 := T0;
           end;
 
+          //E1 := Min(T1.TotElems - 1, EndX);
+          //E2 := Min(T2.TotElems - 1, EndX);
           E1 := Min(T1.TotElems - 1, EndX);
           E2 := Min(T2.TotElems - 1, EndX);
 
@@ -843,14 +900,16 @@ begin
           if Job.EndDiff < LocalStart then Exit;
 
           Spec := TChartLine.Create;
-          Spec.Src := T1.Clone;
+          //Spec.Src := T1.Clone;
+          Spec.Src := T1;
           Spec.Title := GetFormatTensorNameList(T1);
           Spec.S := LocalStart;
           Spec.E := Job.EndDiff;
           Job.Lines.Add(Spec);
 
           Spec := TChartLine.Create;
-          Spec.Src := T2.Clone;
+          //Spec.Src := T2.Clone;
+          Spec.Src := T2;
           Spec.Title := GetFormatTensorNameList(T2);
           Spec.S := LocalStart;
           Spec.E := Job.EndDiff;
@@ -872,9 +931,11 @@ begin
             TT := TGGUFTensorInfo(SelectedTensors[i]);
             if TT = nil then Continue;
             Spec := TChartLine.Create;
-            Spec.Src := TT.Clone;
+            //Spec.Src := TT.Clone;
+            Spec.Src := TT;
             Spec.Title := GetFormatTensorNameList(TT);
             Spec.S := LocalStart;
+            //Spec.E := uMath.Min(TT.TotElems - 1, EndX);
             Spec.E := uMath.Min(TT.TotElems - 1, EndX);
             if Spec.E >= Spec.S then
               Job.Lines.Add(Spec)

@@ -205,7 +205,9 @@ begin
     end;
 
     // 2. Boucle sur tous les shards détectés
-    for I := 1 to TotalCount do
+    // Les shards commencent à 00001, pas 00000.
+    // mais on accepte aussi 00000-of-XXXXX.
+    for I := 0 to TotalCount do
     begin
       // Construction du nom : Base + -XXXXX-of-XXXXX + Extension
       // Note: on récupère l'extension originale à la fin
@@ -216,8 +218,11 @@ begin
         ParseSingleFile(TargetFile, Result, SingleFileSize);
         Result.TotalFileSize := Result.TotalFileSize + SingleFileSize;
       end
+      else  //raise Exception.Create('Shard manquant : ' + TargetFile);
+      if i = 0 then
+        LogT('Shard manquant : ' + TargetFile)
       else
-        raise Exception.Create('Shard manquant : ' + TargetFile);
+        LogE('Shard manquant : ' + TargetFile);
     end;
   end
   else

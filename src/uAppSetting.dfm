@@ -36,7 +36,7 @@ object frmSettings: TfrmSettings
       end
       object lblNVFP4Hint: TLabel
         Left = 16
-        Top = 209
+        Top = 206
         Width = 89
         Height = 13
         Caption = 'NVFP4 Scale (F8) :'
@@ -57,10 +57,17 @@ object frmSettings: TfrmSettings
       end
       object lblDelimiter: TLabel
         Left = 16
-        Top = 245
+        Top = 266
         Width = 89
         Height = 13
         Caption = 'D'#233'limiteur Export :'
+      end
+      object lbNVFP4View: TLabel
+        Left = 16
+        Top = 231
+        Width = 89
+        Height = 13
+        Caption = 'NVFP4View Mode :'
       end
       object chkSaveMetaSeparate: TCheckBox
         Left = 16
@@ -95,28 +102,20 @@ object frmSettings: TfrmSettings
           '32 GB'
           '64 GB')
       end
-      object edtNVFP4: TEdit
-        Left = 191
-        Top = 206
-        Width = 162
-        Height = 21
-        TabOrder = 2
-        Text = '0.00008138'
-      end
       object chkAutoSignature: TCheckBox
         Left = 16
         Top = 117
         Width = 97
         Height = 17
         Caption = 'Auto Signature'
-        TabOrder = 3
+        TabOrder = 2
       end
       object edtSignatureText: TEdit
         Left = 191
         Top = 115
         Width = 162
         Height = 21
-        TabOrder = 4
+        TabOrder = 3
         Text = 'GGUF Editor D++'
       end
       object cbUseImpl: TComboBox
@@ -131,7 +130,7 @@ object frmSettings: TfrmSettings
         ItemIndex = 2
         ParentShowHint = False
         ShowHint = True
-        TabOrder = 5
+        TabOrder = 4
         Text = 'DLL-Impl0'
         OnChange = cbUseImplChange
         Items.Strings = (
@@ -153,7 +152,7 @@ object frmSettings: TfrmSettings
         ItemIndex = 3
         ParentShowHint = False
         ShowHint = True
-        TabOrder = 6
+        TabOrder = 5
         Text = '3: Magnitude (|x|)'
         OnChange = cbRmseTypeChange
         Items.Strings = (
@@ -165,10 +164,10 @@ object frmSettings: TfrmSettings
       end
       object edtExportDelim: TEdit
         Left = 191
-        Top = 237
+        Top = 258
         Width = 162
         Height = 21
-        TabOrder = 7
+        TabOrder = 6
         Text = ';'
       end
       object cbGgmlDll: TComboBox
@@ -177,7 +176,7 @@ object frmSettings: TfrmSettings
         Width = 289
         Height = 21
         Hint = 'DLL de quantification (ggml-base.dll)'
-        TabOrder = 8
+        TabOrder = 7
         Text = 'ggml-base.dll'
       end
       object btnDllBrowse: TButton
@@ -187,8 +186,39 @@ object frmSettings: TfrmSettings
         Height = 25
         Anchors = [akTop, akRight]
         Caption = '...'
-        TabOrder = 9
+        TabOrder = 8
         OnClick = btnDllBrowseClick
+      end
+      object cbNVFP4View: TComboBox
+        Left = 191
+        Top = 230
+        Width = 162
+        Height = 21
+        Hint = 'I8 brut / I8_NVFP4'
+        ItemIndex = 1
+        ParentShowHint = False
+        ShowHint = True
+        TabOrder = 9
+        Text = 'I8_NVFP4'
+        OnChange = cbNVFP4ViewChange
+        Items.Strings = (
+          'I8 brut'
+          'I8_NVFP4')
+      end
+      object edtNVFP4: TComboBox
+        Left = 191
+        Top = 203
+        Width = 162
+        Height = 21
+        Hint = 'I8 brut / I8_NVFP4'
+        ItemIndex = 0
+        ParentShowHint = False
+        ShowHint = True
+        TabOrder = 10
+        Text = '0.00008138'
+        Items.Strings = (
+          '0.00008138'
+          '1')
       end
     end
     object TabSheet2: TTabSheet
@@ -342,6 +372,86 @@ object frmSettings: TfrmSettings
         Caption = 'Cap Auto'
         TabOrder = 9
         OnClick = chkCapAutoClick
+      end
+    end
+    object TabSheet3: TTabSheet
+      Caption = 'NVFP4 / Safe'
+      ImageIndex = 2
+      object lblSufScale: TLabel
+        Left = 16
+        Top = 152
+        Width = 56
+        Height = 13
+        Caption = 'Suffix Scale'
+      end
+      object lblSufWeight: TLabel
+        Left = 16
+        Top = 184
+        Width = 65
+        Height = 13
+        Caption = 'Suffix Weight'
+      end
+      object lblSufAmax: TLabel
+        Left = 16
+        Top = 216
+        Width = 58
+        Height = 13
+        Caption = 'Suffix Amax'
+      end
+      object lblSufOuterDen: TLabel
+        Left = 16
+        Top = 248
+        Width = 85
+        Height = 13
+        Caption = 'Suffix OUTERDEN'
+      end
+      object chkAttachGGUFScales: TCheckBox
+        Left = 16
+        Top = 16
+        Width = 265
+        Height = 17
+        Caption = 'Recherche .scale au chargement GGUF'
+        TabOrder = 0
+      end
+      object chkWriteOuterScale: TCheckBox
+        Left = 16
+        Top = 48
+        Width = 265
+        Height = 17
+        Caption = #201'crire <weight>.scale pour NVFP4'
+        TabOrder = 1
+      end
+      object edtSufScale: TEdit
+        Left = 192
+        Top = 149
+        Width = 159
+        Height = 21
+        TabOrder = 2
+        Text = '.scale'
+      end
+      object edtSufWeight: TEdit
+        Left = 192
+        Top = 181
+        Width = 159
+        Height = 21
+        TabOrder = 3
+        Text = '.weight'
+      end
+      object edtSufAmax: TEdit
+        Left = 192
+        Top = 213
+        Width = 159
+        Height = 21
+        TabOrder = 4
+        Text = '_weight_amax'
+      end
+      object edtSufOuterDen: TEdit
+        Left = 192
+        Top = 240
+        Width = 159
+        Height = 21
+        TabOrder = 5
+        Text = '_weight_outer_scale_denominator'
       end
     end
   end

@@ -12,7 +12,7 @@ uses SysUtils;
 {$Q-}
 {$ALIGN 8}
 
-const { Ranges of the IEEE floating point types, including denormals }
+const
 
   MinSingle = 1.1754943508222875080E-38;
   MinSingleDenormal = 1.4012984643248170709E-45;
@@ -63,6 +63,7 @@ function Gcd64(A, B: Int64): Int64;
 function Lcm64(A, B: Int64): Int64;
 function AlignUpI64(const A, M: Int64): Int64;
 procedure AxisMargin(var Mn, Mx: Double; Frac: Double = 0.025);
+function ProdInt64(const Dims: array of Int64): Int64;
 
 
 { roundf() du C : arrondi loin de zero (Trunc/Round Delphi ne le font pas) }
@@ -337,13 +338,6 @@ begin
   Result := i64; // ClampInt64To32(i64);
 end;
 
-function Ceil1(const X: Single): Integer;
-begin
-  Result := Integer(Trunc(X));
-  if Frac(X) > 0 then
-    Inc(Result);
-end;
-
 
 // PGCD 64 bits (algorithme d'Euclide) ; valeurs absolues
 function Gcd64(A, B: Int64): Int64;
@@ -376,6 +370,17 @@ function AlignUpI64(const A, M: Int64): Int64;
 begin
   if M <= 0 then Exit(A);
   Result := ((A + M - 1) div M) * M;
+end;
+
+function ProdInt64(const Dims: array of Int64): Int64;
+var
+  i: Integer;
+begin
+  Result := 1;
+  if Length(Dims) = 0 then
+    Exit(1);
+  for i := 0 to High(Dims) do
+    Result := Result * Dims[i];
 end;
 
 // Marge proportionnelle a l'ETENDUE (le Mn*1.025 / Mx*1.025 actuel rogne si Mn>0
@@ -472,13 +477,5 @@ begin
   end;
 end;
 
-{ Fonction utilitaire pour imiter le roundf() de la librairie math.h en C }
-function CRound2(const X: Single): Integer;
-begin
-  if X >= 0 then
-    Result := Trunc(X + 0.5)
-  else
-    Result := Trunc(X - 0.5);
-end;
 
 end.

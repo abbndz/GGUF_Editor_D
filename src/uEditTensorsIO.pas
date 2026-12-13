@@ -9,7 +9,7 @@ uses
   uMath, uGGUFModel, uGGUFReader, uGGUFWriter, uGgmlQuants, uGGMLTypes,
   Generics.Collections, SyncObjs, ShellAPI, VCLTee.TeCanvas, uAppConfig,
   uSafeTensors, uTensorTranspose, uGGMLConstants, uLangManager, uFrmAbout,
-  Vcl.Menus, System.Actions, Vcl.ActnList, uTensorsNamesMan, uLog;
+  Vcl.Menus, System.Actions, Vcl.ActnList, uTensorsNamesMan,uLog;
 
 procedure Get_Dit_NameOnly(const ACurrentFile: string ; out Dir, NameOnly: string);
 
@@ -32,7 +32,7 @@ implementation
 
 uses
   uEditTensors, uEditTensorsMan, uEditTensorsView, uMappedNamesManager,
-  uStrUtils, uViewTensors, uEditKVsGGUF;
+  uStrUtils, uViewTensors, uEditKVsGGUF, uFpScaleMeta;
 
 procedure Get_Dit_NameOnly(const ACurrentFile: string ; out Dir, NameOnly: string);
 begin
@@ -48,7 +48,7 @@ begin
   if (Dir = '') or not DirectoryExists(Dir) then
     Dir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
 
-  //Dlg.FileName   := NameOnly;
+ // Dlg.FileName   := NameOnly;
   //Dlg.InitialDir := Dir;
 end;
 
@@ -90,6 +90,10 @@ begin
   T.RmseType := cfg.RmseType; // 3
 end;
 
+procedure DoLoadSource(ASlot: Integer; const AFName: string; AIsST: Boolean);
+begin
+end;
+
 procedure frmEditTensorsActLoadSrcA1Execute(SrcFile: string);
 var
   MInp, MOut: TGGUFFile;
@@ -102,7 +106,6 @@ begin
   SrcFile := Trim(SrcFile);
   if (SrcFile = '') or (not FileExists(SrcFile)) then
   begin
-    // MessageDlg('Sélectionnez un fichier GGUF source valide.', mtWarning, [mbOK], 0);
     MessageDlg(mLang.gMsg('FTE.NoFileSelected'), mtWarning, [mbOK], 0);
     exit;
   end;
@@ -116,7 +119,6 @@ begin
   frmEditTensors.edtSrc1.Text := SrcFile;
   frmEditTensors.ProgressBar1.Position := 0;
   frmEditTensors.ProgressBar1.Visible := True;
-  // frmEditTensors.StatusBar1.Panels[0].Text := 'Lecture de l''en-tête GGUF...';
   eLogMsg(mLang.gMsg('FTE.LoadingHeader'));
   frmEditTensors.lvTensors1.Items.Clear;
   frmEditTensors.FViewTensors1.Clear;
@@ -132,7 +134,6 @@ begin
       T: TGGUFTensorInfo;
     begin
       try
-        //frmEditTensors.FModelInp1 := TGGUFReader.LoadFromFile(SrcFile, frmEditTensors.OnProgressEventLoad);
         MInp := TGGUFReader.LoadFromFile(SrcFile, frmEditTensors.OnProgressEventLoad);
         LogD('[IO] A: %d tensors in %s | mapping="%s" useMap=%s', //
           [MInp.Tensors.Count, FormatDurationMs(SW.ElapsedMilliseconds), cfg.MappingFile1, //
@@ -151,6 +152,11 @@ begin
         if (cfg.MappingFile1 <> 'NoMappedNames') and (MappedN = 0) then
           LogW('[MAP] mapping "%s" renamed 0 of %d tensors in model A (check the pattern file)',  //
             [cfg.MappingFile1, MInp.Tensors.Count]);
+
+        // niveau 3 NVFP4 (.scale F32 -> poids)
+        if cfg.NVFP4AttachOuterScales then
+        if TryAttachOuterScaleFromGGUF(MInp) = 0 then
+          { rien, juste logge dans l'unite };
 
         // Calcule les tailles totales par pattern
         iGSz := CalculateAllPatternSizes(MInp);
@@ -183,6 +189,8 @@ begin
                 eLogMsg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), -1, -1, lvError);
                 MessageDlg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), mtError, [mbOK], 0);
                 FreeAndNil(frmEditTensors.FModelInp1);
+                frmEditTensors.ActLoadSrcA1.Enabled := True;
+                frmEditTensors.ProgressBar1.Visible := False;
               end;
             end)
         end;
@@ -270,6 +278,11 @@ begin
           LogW('[MAP] mapping "%s" renamed 0 of %d tensors in model B (check the pattern file)',  //
             [cfg.MappingFile2, MInp.Tensors.Count]);
 
+        // niveau 3 NVFP4 (.scale F32 -> poids)
+        if cfg.NVFP4AttachOuterScales then
+        if TryAttachOuterScaleFromGGUF(MInp) = 0 then
+          { rien, juste logge dans l'unite };
+
         // Calcule les tailles totales par pattern
         iGSz := CalculateAllPatternSizes(MInp);
 
@@ -303,6 +316,8 @@ begin
               eLogMsg(mLang.gMsg('FTE.LoadError') + ErrMsg, -1, -1, lvError);
               // MessageDlg('Erreur chargement (source2): ' + e.Message, mtError, [mbOK], 0);
               MessageDlg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), mtError, [mbOK], 0);
+              frmEditTensors.ProgressBar1.Visible := False;
+              frmEditTensors.ActLoadSrcB2.Enabled := True;
             end)
         end;
       end;
@@ -393,6 +408,11 @@ begin
           LogW('[MAP] mapping "%s" renamed 0 of %d tensors in model C (check the pattern file)',  //
             [cfg.MappingFile3, MInp.Tensors.Count]);
 
+        // niveau 3 NVFP4 (.scale F32 -> poids)
+        if cfg.NVFP4AttachOuterScales then
+        if TryAttachOuterScaleFromGGUF(MInp) = 0 then
+          { rien, juste logge dans l'unite };
+
 
         // Calcule les tailles totales par pattern
         iGSz := CalculateAllPatternSizes(MInp);
@@ -427,6 +447,8 @@ begin
               eLogMsg(mLang.gMsg('FTE.LoadError') + ErrMsg, -1, -1, lvError);
               // MessageDlg('Erreur chargement (source2): ' + e.Message, mtError, [mbOK], 0);
               MessageDlg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), mtError, [mbOK], 0);
+              frmEditTensors.ProgressBar1.Visible := False;
+              frmEditTensors.ActLoadSrcC3.Enabled := True;
             end)
         end;
       end;
@@ -464,9 +486,11 @@ end;
 procedure frmEditTensorsActLoadSrcSExecute(SrcFile: string);
 var
   MInp: TGGUFFile;
-  iGSz  , MappedN: Int64;
+  iGSz  , MappedN, NScale,TensorCount: Int64;
+  K : Integer;
   OK: Boolean;
   ErrMsg : String;
+  EntryIdx : TDictionary<string, TSafeTensorEntry>;
 begin
   SrcFile := Trim(SrcFile);
   if (SrcFile = '') or (not FileExists(SrcFile)) then
@@ -498,34 +522,38 @@ begin
       M: TSafeTensorsMeta;
       I, J: Integer;
       e: TSafeTensorEntry;
-      T: TGGUFTensorInfo;
+      T, ST: TGGUFTensorInfo;
     begin
       M := nil;
+      MInp := nil;
       try
         eLogMsg('Star LoadSafeTensorsMeta');
         M := LoadSafeTensorsMeta(SrcFile);
         eLogMsg('End LoadSafeTensorsMeta');
         cfg.edtSrcS := SrcFile;
-        // frmEditTensors.FGlobalSizeS := M.TotalFileSize; // CalculateGlobalSize(frmEditTensors.FModelInpS);
-        // frmEditTensors.edtSizeInS.Text := FormatBytes(frmEditTensors.FGlobalSizeS);
+        EntryIdx := BuildSafeEntryIndex(M);
         try
-          //frmEditTensors.FModelInpS := TGGUFFile.Create;
-          //frmEditTensors.FModelInpS.Version := 3;
-          //frmEditTensors.FModelInpS.Alignment := 32;
-          //frmEditTensors.FModelInpS.TensorCount := M.Entries.Count;
           MInp := TGGUFFile.Create;
           MInp.Version := 3;
           MInp.Alignment := 32;
-          MInp.TensorCount := M.Entries.Count;
+
           MInp.InitHeaderPartSizeBytes := 64;
+          TensorCount := 0;// M.Entries.Count;
           MappedN := 0;
+          NScale := 0;
           for I := 0 to M.Entries.Count - 1 do
           begin
             e := M.Entries[I];
+            if IsAbsorbedFpMetaEntry(e.Name) then   // amax/den -> absorbes dans le .scale
+            begin
+              LogN('[AbsorbedFpMeta] tenseur : %s (Ignored)', [e.Name]);
+              Continue;
+            end;
             T := TGGUFTensorInfo.Create;
             T.Name := U8ToA(e.Name);
             if cfg.UseIgnoredPrefixesS and IsIgnoredPrefix(T.Name) then
             begin
+              LogI('[IgnoredPrefixes] tenseur : %s (Ignored)', [T.Name]);
               T.Free;
               Continue;
             end;
@@ -536,15 +564,6 @@ begin
             if T.NDims > 0 then
             begin
               SetLength(T.Dims, T.NDims);
-              { for J := 0 to High(e.ShapeArray) do
-                begin
-                T.Dims[J] := e.ShapeArray[J];
-                if J > 0 then
-                T.Rows := T.Rows * T.Dims[J];
-                end; }
-              // INVERSION DES DIMENSIONS
-              // On remplit T.Dims en lisant l'array de Safetensors à l'envers
-              // Safetensors [A, B] -> GGUF [B, A]
               for J := 0 to T.NDims - 1 do
               begin
                 T.Dims[J] := e.ShapeArray[(T.NDims - 1) - J];
@@ -555,12 +574,14 @@ begin
             end;
             T.TotElems := T.Cols * T.Rows;
 
-            T.TensorTypeOrg := SafeTensorsDTypeToGGML(e.DType);
+            T.TensorTypeST := SafeTensorsDTypeToGGML(e.DType);
+            T.TensorTypeOrg := T.TensorTypeST ;
             T.TensorType := T.TensorTypeOrg;
             T.IsSafetensors := True;
             T.TensorDataFilePos := e.HeaderDataStart; // Début des données = 8 (taille LE) + HeaderSize
             T.Offset := e.OffsetStart; // Offset relatif aux données
             T.SourceOffset := e.OffsetStart;
+            T.ByteSizeST := e.ByteSize;
             T.ByteSize := e.ByteSize;
             T.ByteSizeOrg := e.ByteSize;
             T.SourceFile := e.SourceFile;
@@ -584,33 +605,60 @@ begin
               T.TransposFile := '';
             end;
             T.Keep := True;
+            T.IsSafetensors := True;
             MInp.Tensors.Add(T);
+            TensorCount := TensorCount + 1;
+
+            // classification + rattachement de l'echelle de BLOC (e.DType = dtype SOURCE de la DATA)
+            K := DetectSafeView(T, e.DType, EntryIdx);
+
+            if cfg.NVFP4AttachOuterScales then
+            if K = GGML_TYPE_NVFP4_ST then
+            begin
+              ST := TryAttachOuterScaleFromSafe(T, MInp, EntryIdx);   // cree <name>.scale F32 (outer) si _amax/_denom
+              if ST <> nil then
+              begin
+                Inc(NScale);
+                Inc(TensorCount);
+                LogN('[AttachFpScale] tenseur : %s ', [ST.Name]);
+              end;
+            end;
           end;
-          iGSz:= CalculateAllPatternSizes(MInp);
+          MInp.TensorCount := TensorCount;
+          iGSz := CalculateAllPatternSizes(MInp);
           // eLogMsg('End CalculateAllPatternSizes');
           eLogMsg(mLang.gMsgFmt('FTE.SafetensorsLoaded', [SrcFile]));
           eLogMsg(mLang.gMsg('FTE.Ready'));
-        finally
-          M.Free;
-        end;
-        OK := True;
-      except
-        on e: Exception do
-        begin
-          ErrMsg := e.Message;
-          FreeAndNil(MInp);
-          if Assigned(M) then
-            FreeAndNil(M);
-          TThread.Queue(nil,
-            procedure
-            begin
+          if NScale > 0 then
+            LogN('[FPSCALE] %d tenseur(s) .scale synthetises (memoire)', [NScale]);
+
+          OK := True;
+
+        except
+          on e: Exception do
+          begin
+            ErrMsg := e.Message;
+            if Assigned(MInp) then
+               FreeAndNil(MInp);
+            TThread.Queue(nil,
+              procedure
+              begin
               // eLogMsg('ERREUR Load S: ' + e.Message);
-              eLogMsg(mLang.gMsg('FTE.LoadError') + ErrMsg, -1, -1, lvError);
+                eLogMsg(mLang.gMsg('FTE.LoadError') + ErrMsg, -1, -1, lvError);
               // MessageDlg('Erreur chargement Safetensors: ' + e.Message, mtError, [mbOK], 0);
-              MessageDlg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), mtError, [mbOK], 0);
+                MessageDlg(mLang.gMsgFmt('FTE.FileLoadError', [ErrMsg]), mtError, [mbOK], 0);
               //FreeAndNil(frmEditTensors.FModelInpS);
-            end)
+              frmEditTensors.ActLoadSrcS.Enabled := True;
+              frmEditTensors.ProgressBar1.Visible := False;
+              end);
+          end;
+
         end;
+      finally
+        if Assigned(EntryIdx) then
+          FreeAndNil(EntryIdx);
+        if Assigned(M) then
+          FreeAndNil(M);
       end;
       TThread.Queue(nil,
         procedure
@@ -621,11 +669,6 @@ begin
           begin
             FreeAndNil(frmEditTensors.FModelInpS);
             frmEditTensors.FModelInpS := MInp;
-            {if not Assigned(frmEditTensors.FModelOut) then
-            begin
-              FreeAndNil(frmEditTensors.FModelOut);
-              frmEditTensors.FModelOut := MOut;
-            end;   }
             frmEditTensors.FGlobalSizeS := iGSz;
             if (cfg.MappingFileS <> 'NoMappedNames') and (MappedN = 0) then
                LogW('[MAP] mapping "%s" renamed 0 of %d tensors in model S (check the pattern file)',  //
@@ -634,6 +677,8 @@ begin
             LogN('[IO] model S ready: %d tensors, %d mapped, %s', //
               [MInp.Tensors.Count, MappedN, FormatBytes2f(iGSz), MInp.Tensors.Count]);
                                                 // frmEditTensors.edtSizeInS.Text
+
+
             frmEditTensors.stBar1.Panels[SB_MS].Text := FormatBytes2f(frmEditTensors.FGlobalSizeS);
             frmEditTensorsRebuildViewS;
             frmEditTensors.lvTensorsS.Invalidate; // Force le rafraîchissement visuel
@@ -803,6 +848,13 @@ begin
       exit;
     end;
   end;
+
+   RelinkOuterScaleTensors(NewModel);
+
+  // Filet : tout poids marqué NVFP4/MXFP4 sans .scale -> synthetise l'outer.
+  // (idempotent : ne recree pas si OuterScaleTensor est deja pose par l'async).
+  //if cfg.NVFP4WriteOuterScale then
+  PrepareNVFP4OuterScalesForTarget(NewModel);
 
   if not frmEditTensors.BeginSave then
   begin

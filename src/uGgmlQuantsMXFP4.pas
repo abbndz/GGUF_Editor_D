@@ -14,6 +14,12 @@ uses
 // DEQUANTISATION MXFP4 (pas de preset : format OCP déterministe)
 procedure DequantMXFP4(const Data: PByte; Dest: PSingle; n_row: Integer);
 
+// VUE MXFP4 Safetensors (GPT-OSS) : blocks U8 (2 FP4/octet) + scales U8 (E8M0) par 32.
+// Symetrique exact de DequantI8AsNVFP4 (pas d'outer scale).
+procedure DequantI8AsMXFP4(const pData, pScales: PByte; Dest: PSingle; nElem: Integer; outerScale: Single = 1.0);
+
+
+
 // QUANTISATION MXFP4 (Reference déterministe - unique, comme quantize_row_mxfp4_ref)
 // ntry : nombre d'itérations de la grille d'ajustement de l'exposant E8M0 (0..3)
 procedure QuantMXFP4_Ref(pSrc: PSingle; Dest: PByte; n_row: Integer; ntry: Integer = 0);
@@ -30,14 +36,7 @@ procedure QuantMXFP4_Impl5(pSrc: PSingle; Dest: PByte; n_row: Integer; qWeights:
 
 implementation
 
-// E8M0 -> FP32 : 2^(e - 127)  (bit implicite = 1, exposant non biaisé = e - 127)
-function E8M0ToFP32a(e: Byte): Single;
-begin
-  // Result := Exp2(Single(e) - 127.0);
-  if e = 0 then
-    Exit(0.0);
-  Result := Exp((e - 127) * Ln(2.0)); // Compatibilité Delphi < 10.3
-end;
+uses uFpScaleMeta;
 
 function E8M0ToFP32(e: Byte): Single;
 var
@@ -99,6 +98,43 @@ begin
     Inc(Dest, QK_MXFP4);
     Inc(pBlock);
   end;
+end;
+
+procedure DequantI8AsMXFP4(const pData, pScales: PByte; Dest: PSingle; nElem: Integer; outerScale: Single = 1.0);
+var
+  i, j, base, half: Integer;
+  b: Byte;
+  d: Single;
+begin
+  DequantI8AsFP4(pData, pScales, Dest, nElem, QK_MXFP4, E8M0ToFP32, 1.0);
+  {if (nElem <= 0) then Exit;
+  if (nElem mod QK_MXFP4) <> 0 then
+  begin
+    nElem := (nElem div QK_MXFP4) * QK_MXFP4;   // troncature propre sur un bloc complet
+    if nElem <= 0 then Exit;
+  end;
+  half := QK_MXFP4 div 2;
+  for i := 0 to (nElem div QK_MXFP4) - 1 do
+  begin
+    d := E8M0ToFP32(pScales[i]) * outerScale;
+    base := i * QK_MXFP4;
+    if FP4_PAIR_INTERLEAVE then
+      // octet j = [elem 2*j (low), elem 2*j+1 (high)]
+      for j := 0 to half - 1 do
+      begin
+        b := pData[i * half + j];
+        Dest[base + 2 * j]     := kvalues_mxfp4[b and $0F] * d;
+        Dest[base + 2 * j + 1] := kvalues_mxfp4[b shr 4] * d;
+      end
+    else
+      // octet j = [elem j (low), elem j+half (high)]   <-- half, PAS 8 (bug MXFP4/32)
+      for j := 0 to half - 1 do
+      begin
+        b := pData[i * half + j];
+        Dest[base + j]         := kvalues_mxfp4[b and $0F] * d;
+        Dest[base + j + half]  := kvalues_mxfp4[b shr 4] * d;
+      end;
+  end;   }
 end;
 
 procedure QuantMXFP4_Ref(pSrc: PSingle; Dest: PByte; n_row: Integer; ntry: Integer = 0);

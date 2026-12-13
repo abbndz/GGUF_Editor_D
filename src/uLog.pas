@@ -62,7 +62,7 @@ procedure LogN(const sLog: string); overload; inline; // notice
 procedure LogW(const Fmt: string; const Args: array of const); overload; // warn
 procedure LogW(const sLog: string); overload; inline; // warn
 procedure LogE(const Fmt: string; const Args: array of const); overload; // error
-procedure LogE(const sLog: string); overload; inline// error
+procedure LogE(const sLog: string); overload; inline;// error
 function LogOnce(var Seen: TStrings; const Key: string): Boolean;
 // LogE : inline; => [dcc64 Erreur] uLog.pas(57): E2439 La fonction inline ne doit pas comporter d'argument tableau ouvert
 

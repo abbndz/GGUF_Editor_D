@@ -4,7 +4,7 @@
   HISTOGRAMME  --  modele « JOB » (l'ouvrier ne lit NI cfg NI VCL)
   ----------------------------------------------------------------------------
   GenerateHistogram(Fast|Full)      (VCL thread)
-    FillJobFromUi   : cfg + controles -> record plat, CLONE les tenseurs
+    FillJobFromUi   : cfg + controles -> record plat, lit les tenseurs
     1 thread        : MesurerZone -> ResolveWindow -> PrepareBins -> Biner
     HistoApplyJob   : (VCL) series, 2 axes, edtWin*/edtVal*/edtCnt*, lblHistStat,
                       statusbar, logs.  Job perime/annule = JETE.  Puis EndRender.
@@ -31,10 +31,10 @@ interface
 
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.Threading,
-  System.Diagnostics, System.Generics.Collections,
-  VclTee.Chart, VclTee.Series, Vcl.Graphics, VclTee.TeEngine,
-  uMath, uGGUFModel, uGGMLTypes, uAppConfig, uGGMLConstants, uLangManager,
-  uTensorStreamReader, uFullDiffPipeline, uLog, uDiffStats;
+  System.Diagnostics, System.Generics.Collections, VclTee.Chart, VclTee.Series,
+  Vcl.Graphics, VclTee.TeEngine,  uMath, uGGUFModel, uGGMLTypes, uAppConfig,
+  uGGMLConstants, uLangManager, uTensorStreamReader, uFullDiffPipeline, uLog,
+  uDiffStats , uFpScaleMeta;
 
 type
   { ---- UN histogramme : compteurs + stats.  Aucun etat VCL. ----------------
@@ -88,7 +88,7 @@ type
     WMin, WMax: Double;           // fenetre appliquee
     ImplLabel: string;
     RmseIdx: Integer;
-    VFPScale: Double;
+    UserFP_Scale: Single;
     // mesure + couverture
     MeasLo, MeasHi: Double;
     MeasOk: Boolean;
@@ -118,7 +118,6 @@ uses uViewTensors, uViewTensorsChart, uStrUtils;
 
 const
   CHISTO_PCT_DETECT = 25;    // poids de la passe de mesure dans la progression
-  CSE_KAPPA         = 0.8;   // kappa-1 : residu de quantification
   CWIN_MARGIN = 0.05;    // marge d'extension quand la mesure vient d'un echantillon
 
 
@@ -292,7 +291,7 @@ end;
 destructor THistoSeries.Destroy;
 begin
   SetLength(H.Counts, 0);
-  Src.Free;
+ // Src.Free;
   inherited;
 end;
 
@@ -300,7 +299,7 @@ constructor THistoJob.Create;
 begin
   Series := TObjectList<THistoSeries>.Create(True);
   FillChar(Stats, SizeOf(Stats), 0);
-  VFPScale := 1.0;
+  UserFP_Scale := 1.0;
   MeasLo := MaxDouble; MeasHi := -MaxDouble; MeasOk := False;
 end;
 
@@ -329,19 +328,25 @@ var
   Sr: THistoSeries;
 begin
   Job.MeasOk := False;
-  Job.MeasLo := MaxDouble; Job.MeasHi := -MaxDouble;
+  Job.MeasLo := MaxDouble;
+  Job.MeasHi := -MaxDouble;
   for k := 0 to Job.Series.Count - 1 do
   begin
     Sr := Job.Series[k];
-    if not Sr.H.Ok then Continue;
+    if not Sr.H.Ok then
+      Continue;
     if not Job.MeasOk then
     begin
-      Job.MeasLo := Sr.H.Lo; Job.MeasHi := Sr.H.Hi; Job.MeasOk := True;
+      Job.MeasLo := Sr.H.Lo;
+      Job.MeasHi := Sr.H.Hi;
+      Job.MeasOk := True;
     end
     else
     begin
-      if Sr.H.Lo < Job.MeasLo then Job.MeasLo := Sr.H.Lo;
-      if Sr.H.Hi > Job.MeasHi then Job.MeasHi := Sr.H.Hi;
+      if Sr.H.Lo < Job.MeasLo then
+        Job.MeasLo := Sr.H.Lo;
+      if Sr.H.Hi > Job.MeasHi then
+        Job.MeasHi := Sr.H.Hi;
     end;
   end;
 end;
@@ -376,12 +381,8 @@ begin
     end;
 end;
 
-{ ============================================================================
-  4. LE parcours unique (FAST) : remplace HistoDetectLine / HistoDetectDiff /
-     HistoFillBins / HistoFillDiff.  1 lecteur, ou 2 alignes sur le PPC si
-     Srs a 2 elements (mode couple) -> UNE seule lecture pour les deux.
-============================================================================ }
-
+{ LE parcours unique (FAST) : 1 lecteur, ou 2 alignes sur le PPC si
+     Srs a 2 elements (mode couple) -> UNE seule lecture pour les deux. }
 function WalkSeries(Job: THistoJob; Srs: THistoSeriesArr;
   PhaseBin: Boolean; Visit: THistoVisit): Boolean;
 var
@@ -417,7 +418,7 @@ begin
         R.Free;
         Exit;
       end;
-      R.SetOutScale(Job.VFPScale);
+      R.SetOutScale(Job.UserFP_Scale);
       Rs[k] := R;
       Srs[k].H.UnitE := R.PPC;
     end;
@@ -583,7 +584,8 @@ begin
   for k := 0 to n - 1 do
   begin
     P.Specs[k] := MakeFullSpec(Srs[k].Src);
-    if P.Specs[k].ApplyScale then P.Specs[k].OutScale := Single(Job.VFPScale);
+    if P.Specs[k].ApplyScale then
+      P.Specs[k].OutScale := Job.UserFP_Scale;
     if not P.Specs[k].Valid then
     begin
       if LogIsOn(lvError) then
@@ -718,9 +720,12 @@ begin
     if Srs[0].H.Ok then
       Job.ExactMeas := True;
 
-    // ★ couverture REELLE (le decalage d'alignement <= PPC-1 est absorbe par Min)
+    // couverture REELLE (le decalage d'alignement <= PPC-1 est absorbe par Min)
     Srs[0].H.ReadElems := Min(DoneMax, EE - SE);
-    Srs[1].H.ReadElems := 0;     // passe jointe : une unite
+    //Srs[1].H.ReadElems := 0;     // passe jointe : une unite
+    // le passe FULL jointe ne lit qu’une seule fois les deux tenseurs :
+    Srs[1].H.ReadElems := Min(DoneMax, EE - SE);
+
     if (DoneMax < (EE - SE)) and not Cancelled then
       LogW('[FULL] zone [%d..%d] couverte a %.2f%% (%d/%d elem)',
         [SE, EE - 1, 100.0 * DoneMax / (EE - SE), DoneMax, EE - SE]);
@@ -1170,7 +1175,7 @@ begin
 
     Job.ImplLabel := frmViewTensors.cbUseImpl.Text;
     Job.RmseIdx   := frmViewTensors.cbRmseType.ItemIndex;
-    Job.VFPScale  := cfg.VFP_Scale;
+    Job.UserFP_Scale  := cfg.UserFP_Scale;
 
     if Sel.Count = 0 then
       Exit;
@@ -1189,12 +1194,21 @@ begin
         T0 := T1; T1 := T2; T2 := T0;
       end;
       Sr := THistoSeries.Create;
-      Sr.Src := T1.Clone; Sr.Title := GetFormatTensorNameList(T1);
-      Sr.S := Job.ElemStart; Sr.E := Min(T1.TotElems - 1, Job.ElemEnd);
+      //Sr.Src := T1.Clone;
+      Sr.Src := T1;
+      Sr.Title := GetFormatTensorNameList(T1);
+      Sr.S := Job.ElemStart;
+      //Sr.E := Min(T1.TotElems - 1, Job.ElemEnd);
+      Sr.E := Min(T1.TotElems - 1, Job.ElemEnd);
+
       Job.Series.Add(Sr);
       Sr := THistoSeries.Create;
-      Sr.Src := T2.Clone; Sr.Title := GetFormatTensorNameList(T2);
-      Sr.S := Job.ElemStart; Sr.E := Min(T2.TotElems - 1, Job.ElemEnd);
+      //Sr.Src := T2.Clone;
+      Sr.Src := T2;
+      Sr.Title := GetFormatTensorNameList(T2);
+      Sr.S := Job.ElemStart;
+      //Sr.E := Min(T2.TotElems - 1, Job.ElemEnd);
+      Sr.E := Min(T2.TotElems - 1, Job.ElemEnd);
       Job.Series.Add(Sr);      // l'intersection est faite par le parcours
       Exit;
     end;
@@ -1204,8 +1218,12 @@ begin
       TT := TGGUFTensorInfo(Sel[i]);
       if TT = nil then Continue;
       Sr := THistoSeries.Create;
-      Sr.Src := TT.Clone; Sr.Title := GetFormatTensorNameList(TT);
-      Sr.S := Job.ElemStart; Sr.E := Min(TT.TotElems - 1, Job.ElemEnd);
+      //Sr.Src := TT.Clone;
+      Sr.Src := TT;
+      Sr.Title := GetFormatTensorNameList(TT);
+      Sr.S := Job.ElemStart;
+      //Sr.E := Min(TT.TotElems - 1, Job.ElemEnd);
+      Sr.E := Min(TT.TotElems - 1, Job.ElemEnd);
       if Sr.E >= Sr.S then Job.Series.Add(Sr) else Sr.Free;
     end;
   finally

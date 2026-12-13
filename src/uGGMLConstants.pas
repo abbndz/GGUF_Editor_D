@@ -10,6 +10,11 @@ uses
 type
   PDouble = ^Double;
 
+type
+  /// Pointeur de fonction decodeur d'echelle (1 octet -> float). On passe UE4M3ToFP32 ou E8M0ToFP32
+  /// sans que cette unite ait besoin de les connaitre (pas de uses circulaire).
+  TFpScaleFn = function(b: Byte): Single;
+
 const
   // GROUP_EPS (zéros de scale), EPS_SUM (déterminants), EPS_SCALE (dénominateurs) :
   EPS_SCORE = 1E-15;
@@ -27,8 +32,11 @@ const
 
 type
   EGGML = class(Exception); // Exception personnalisée pour erreurs de quantification GGML
+  EGGUF = class(Exception);
 
   TGGMLShape = array of Int64; // Type générique pour stocker la dimension des tenseurs GGML
+
+  TArrayOfSingle = array of Single;
 
   // CONSTANTES D'IDENTIFIANTS GGML (Statiques)
 const
@@ -51,6 +59,9 @@ const
   // NVFP4 (FP4 E2M1 + 4 échelles UE4M3, sous-blocs de 16, super-bloc de 64)
   QK_NVFP4 = 64;
   QK_NVFP4_SUB = 16;
+  QK_NV4_SUBH = 8;
+  FP4_BLOCK = QK_NVFP4_SUB;
+
 
   // Dimensions de blocs
   // Q2_K
@@ -113,6 +124,19 @@ const
   // Q5_0
   Q50_SUB = 32;
   Q50_NMAXQ = 31;
+
+  // Q6_X - type personnalisé de test, non compatible llama.cpp.
+  // 128 éléments / bloc.
+  // Bloc :
+  //   d0 : Word / BF16
+  //   d1 : Word / BF16
+  //   d2 : Word / BF16
+  //   d3 : Word / BF16
+  //   qd : 32 octets  -> 128 x 2 bits
+  //   qq : 64 octets  -> 128 x 4 bits
+  // Taille = 4 * 2 + 32 + 64 = 104 octets
+
+
 
 const
   GGML_TYPE_F32 = 0;
@@ -183,6 +207,12 @@ const
 var
   GGML_TYPE_F8_E5M2, GGML_TYPE_F8_E4M3FN, GGML_TYPE_F8_E5M2FN: Integer;
 
+  // Types logiques internes pour les vues Safetensors.
+  // Ils ne doivent pas être écrits tels quels dans un GGUF final :
+  GGML_TYPE_NVFP4_ST: Integer = -1;
+  GGML_TYPE_MXFP4_ST: Integer = -1;
+  GGML_TYPE_MXFP8_ST:   Integer = -1;
+
 const
   kvalues_mxfp4: array [0 .. 15] of Single = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0,
     -4.0, -6.0);
@@ -190,20 +220,33 @@ const
   // GGML_TYPE_F8_E4M3 = 42;
   // GGML_TYPE_F8_E5M2 = 43;
 const
-  CDefaultGGMLTypeNames: array [0 .. 43] of string = ('F32', 'F16', 'Q4_0', 'Q4_1', 'Q4_2', 'Q4_3', 'Q5_0', 'Q5_1',
+  CDefaultGGMLTypeNames: array [0 .. 49] of string = ('F32', 'F16', 'Q4_0', 'Q4_1', 'Q4_2', 'Q4_3', 'Q5_0', 'Q5_1',
     'Q8_0', 'Q8_1', 'Q2_K', 'Q3_K', 'Q4_K', 'Q5_K', 'Q6_K', 'Q8_K', 'IQ2_XXS', 'IQ2_XS', 'IQ3_XXS', 'IQ1_S', 'IQ4_NL',
     'IQ3_S', 'IQ2_S', 'IQ4_XS', 'I8', 'I16', 'I32', 'I64', 'F64', 'IQ1_M', 'BF16', 'Q4_0_4_4', 'Q4_0_4_8', 'Q4_0_8_8',
-    'TQ1_0', 'TQ2_0', 'IQ4_NL_4_4', 'IQ4_NL_4_8', 'IQ4_NL_8_8', 'MXFP4', 'NVFP4', 'Q1_0', 'Q2_0', 'F8_E4M3');
+    'TQ1_0', 'TQ2_0', 'IQ4_NL_4_4', 'IQ4_NL_4_8', 'IQ4_NL_8_8', 'MXFP4', 'NVFP4', 'Q1_0', 'Q2_0', 'F8_E4M3',
+     'F8_E5M2' , 'F8_E4M3FN', 'F8_E5M2FN', 'NVFP4_ST', 'MXFP4_ST' , 'MXFP8_ST'
+    );
 
-  GGMLTypePasImplExist: array [0 .. 43] of Boolean = (True { F32 } , True { F16 } , True { Q4_0 } , True { Q4_1 } ,
-    False { Q4_2 } , False { Q4_3 } , True { Q5_0 } , True { Q5_1 } , True { Q8_0 } , False { Q8_1 } , True { Q2_K } ,
+  GGMLTypePasImplExist: array [0 .. 49] of Boolean = (True { F32 } , True { F16 } , True { Q4_0 } , True { Q4_1 } ,
+    False { Q4_2 } , False { Q4_3 } , True { Q5_0 } , True { Q5_1 } , True { Q8_0 } , True { Q8_1 } , True { Q2_K } ,
     True { Q3_K } , True { Q4_K } , True { Q5_K } , True { Q6_K } , True { Q8_K } , True { IQ2_XXS } , True { IQ2_XS } ,
     True { IQ3_XXS } , True { IQ1_S } , True { IQ4_NL } , True { IQ3_S } , True { IQ2_S } , True { IQ4_XS } ,
     False { I8 } , False { I16 } , False { I32 } , False { I64 } , False { F64 } , True { IQ1_M } , True { BF16 } ,
     False { Q4_0_4_4 } , False { Q4_0_4_8 } , False { Q4_0_8_8 } , False { TQ1_0 } , False { TQ2_0 } ,
     False { IQ4_NL_4_4 } , False { IQ4_NL_4_8 } , False { IQ4_NL_8_8 } , True { MXFP4 } , True { NVFP4 } ,
-    True { Q1_0 } , True { Q2_0 } , True { F8_E4M3 }
+    True { Q1_0 } , True { Q2_0 } , True { F8_E4M3 } , False { F8_E5M2 } , False { F8_E4M3FN },
+    False { F8_E5M2FN }, False { NVFP4_ST }, False { MXFP4_ST  }, False { MXFP8_ST }
     );
+
+  {  TGGMLRegistry.AddSoftwareTypes :
+  GGML_TYPE_F8_E5M2 := FCount + 0;
+  GGML_TYPE_F8_E4M3FN := FCount + 1;
+  GGML_TYPE_F8_E5M2FN := FCount + 2;
+  GGML_TYPE_NVFP4_ST  := StartIdx + 3;
+  GGML_TYPE_MXFP4_ST  := StartIdx + 4;
+  GGML_TYPE_MXFP8_ST  := StartIdx + 5;
+  // Nouveau type personnalisé.
+  GGML_TYPE_Q6_X := StartIdx + 6;   }
 
   CDefaultGGMLTypeIsQuant: array [0 .. 43] of Boolean = (False { F32 } , False { F16 } , True { Q4_0 } , True { Q4_1 } ,
     True { Q4_2 } , True { Q4_3 } , True { Q5_0 } , True { Q5_1 } , True { Q8_0 } , True { Q8_1 } , True { Q2_K } ,
@@ -211,7 +254,8 @@ const
     True { IQ3_XXS } , True { IQ1_S } , True { IQ4_NL } , True { IQ3_S } , True { IQ2_S } , True { IQ4_XS } ,
     False { I8 } , False { I16 } , False { I32 } , False { I64 } , False { F64 } , True { IQ1_M } , False { BF16 } ,
     True { Q4_0_4_4 } , True { Q4_0_4_8 } , True { Q4_0_8_8 } , True { TQ1_0 } , True { TQ2_0 } , True { IQ4_NL_4_4 } ,
-    True { IQ4_NL_4_8 } , True { IQ4_NL_8_8 } , True { MXFP4 } , True { NVFP4 } , True { Q1_0 } , True { Q2_0 }, False { F8_E4M3 }
+    True { IQ4_NL_4_8 } , True { IQ4_NL_8_8 } , True { MXFP4 } , True { NVFP4 } , True { Q1_0 } , True { Q2_0 },
+    False { F8_E4M3 }
     );
 
   CDefaultGGMLTypeBlockElems: array [0 .. 43] of Integer = (1 { F32 } , 1 { F16 } , 32 { Q4_0 } , 32 { Q4_1 } ,
@@ -224,7 +268,7 @@ const
     );
 
   CDefaultGGMLTypeBlockBytes: array [0 .. 43] of Integer = (4 { F32 } , 2 { F16 } , 18 { Q4_0 } , 20 { Q4_1 } ,
-    20 { Q4_2 } , 20 { Q4_3 } , 22 { Q5_0 } , 24 { Q5_1 } , 34 { Q8_0 } , 36 { Q8_1 } , 84 { Q2_K } , 110 { Q3_K } ,
+    20 { Q4_2 } , 20 { Q4_3 } , 22 { Q5_0 } , 24 { Q5_1 } , 34 { Q8_0 } , 34 {36 Q8_1 } , 84 { Q2_K } , 110 { Q3_K } ,
     144 { Q4_K } , 176 { Q5_K } , 210 { Q6_K } , 292 { Q8_K } , 66 { IQ2_XXS } , 74 { IQ2_XS } , 98 { IQ3_XXS } ,
     50 { IQ1_S } , 18 { IQ4_NL } , 110 { IQ3_S } , 82 { IQ2_S } , 136 { IQ4_XS } , 1 { I8 } , 2 { I16 } , 4 { I32 } ,
     8 { I64 } , 8 { F64 } , 56 { IQ1_M } , 2 { BF16 } , 20 { Q4_0_4_4 } , 20 { Q4_0_4_8 } , 20 { Q4_0_8_8 } ,
@@ -443,8 +487,13 @@ type
 
   PBlockQ8_0 = ^TBlockQ8_0;
 
-  TBlockQ8_1 = packed record
+  TBlockQ8_1o = packed record
     d, s: Word; // delta & sum(qs)
+    qs: array [0 .. 31] of ShortInt; // 32 octets
+  end;
+
+  TBlockQ8_1 = packed record
+    d : Word;  // BF16 scale
     qs: array [0 .. 31] of ShortInt; // 32 octets
   end;
 

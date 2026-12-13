@@ -136,12 +136,10 @@ type
     mnuTensorVisu: TMenuItem;
     mnuTools: TMenuItem;
     mnuSettings: TMenuItem;
-    ActSplitMerge: TAction;
     ActShowLogs: TAction;
     ActAbout: TAction;
     ActHelp: TAction;
     mnuSep4: TMenuItem;
-    mnuSplitMerge: TMenuItem;
     mnuSep3: TMenuItem;
     mnuLogs: TMenuItem;
     mnuHelpDoc: TMenuItem;
@@ -248,7 +246,6 @@ type
     procedure ActViewKVsExecute(Sender: TObject);
     procedure ActSettingsExecute(Sender: TObject);
     procedure ActShowLogsExecute(Sender: TObject);
-    procedure ActSplitMergeExecute(Sender: TObject);
     procedure ActAboutExecute(Sender: TObject);
     procedure ActHelpExecute(Sender: TObject);
     procedure mnuExitClick(Sender: TObject);
@@ -390,8 +387,9 @@ var
 implementation
 
 uses
-  uEditTensorsMan, uEditTensorsIO, uEditTensorsView,uQuantPresetConfig, uViewTensors, uEditKVsGGUF,
-  uSplitMerge, uMappedNamesManager, uAppSetting, uEditArrayDlg, uFrmAbout;
+  uEditTensorsMan, uEditTensorsIO, uEditTensorsView,uQuantPresetConfig,
+  uViewTensors, uEditKVsGGUF,  uMappedNamesManager, uAppSetting, uEditArrayDlg,
+  uFrmAbout;
 
 {$R *.dfm}
 
@@ -1932,16 +1930,6 @@ begin
   if not Assigned(frmLogs) then
     Application.CreateForm(TfrmLogs, frmLogs);
   frmLogs.Show;
-end;
-
-procedure TfrmEditTensors.ActSplitMergeExecute(Sender: TObject);
-begin
-  if frmSplitMerge = nil then
-    Application.CreateForm(TfrmSplitMerge, frmSplitMerge);
-  try
-    frmSplitMerge.Show;
-  finally
-  end;
 end;
 
 procedure TfrmEditTensors.ActViewKVsExecute(Sender: TObject);

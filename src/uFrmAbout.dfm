@@ -51,7 +51,7 @@ object FrmAbout: TFrmAbout
       Align = alBottom
       Alignment = taCenter
       AutoSize = False
-      Caption = #39'Build: 1.2.32.236 (21/11/2026)'#39
+      Caption = #39'Build: 1.3.32.239 (12/12/2026)'#39
       Font.Charset = DEFAULT_CHARSET
       Font.Color = clBtnText
       Font.Height = -12

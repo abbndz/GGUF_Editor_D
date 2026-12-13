@@ -29,7 +29,7 @@ procedure frmEditTensorsUpdateDiffCFromA;
 
 implementation
 
-uses uEditTensors, uEditTensorsIO, uViewTensors, uEditKVsGGUF, uSplitMerge, uMappedNamesManager,
+uses uEditTensors, uEditTensorsIO, uViewTensors, uEditKVsGGUF, uMappedNamesManager,
   uGGUFTypes, uEditKVsGGUFNewKey, uEditStringDlg, uEditArrayDlg, uFrmAbout, uAppSetting, uLog;
 
 function CompareTensorsByName(Item1, Item2: Pointer): Integer;
@@ -152,7 +152,6 @@ begin
   mLang.Translate(frmEditArrayDlg);
   mLang.Translate(frmEditNewKV);
   mLang.Translate(frmMappedNamesManager);
-  mLang.Translate(frmSplitMerge);
   mLang.Translate(frmSettings);
   mLang.Translate(frmAbout);
   mLang.Translate(frmLogs);

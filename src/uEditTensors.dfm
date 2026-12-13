@@ -75,7 +75,6 @@ object frmEditTensors: TfrmEditTensors
     Align = alClient
     TabOrder = 1
     OnChange = PageControl1Change
-    ExplicitHeight = 353
     object TabSheetModInA: TTabSheet
       Caption = 'Model A (Input 1 gguf)'
       object lvTensors1: TListView
@@ -149,7 +148,6 @@ object frmEditTensors: TfrmEditTensors
         OnAdvancedCustomDrawSubItem = lvTensors1AdvancedCustomDrawSubItem
         OnColumnClick = lvTensors1ColumnClick
         OnSelectItem = lvTensorSelectItem
-        ExplicitHeight = 209
       end
       object PanBotEdit1: TPanel
         Left = 0
@@ -159,7 +157,6 @@ object frmEditTensors: TfrmEditTensors
         Align = alBottom
         BevelOuter = bvNone
         TabOrder = 1
-        ExplicitTop = 287
         DesignSize = (
           596
           38)
@@ -313,7 +310,7 @@ object frmEditTensors: TfrmEditTensors
         end
         object btnBrowseSrc1: TButton
           Left = 422
-          Top = 11
+          Top = 9
           Width = 80
           Height = 25
           Action = ActBrowseSrcA1
@@ -460,7 +457,6 @@ object frmEditTensors: TfrmEditTensors
         Align = alBottom
         BevelOuter = bvNone
         TabOrder = 1
-        ExplicitTop = 287
         DesignSize = (
           596
           38)
@@ -761,7 +757,6 @@ object frmEditTensors: TfrmEditTensors
         Align = alBottom
         BevelOuter = bvNone
         TabOrder = 1
-        ExplicitTop = 287
         DesignSize = (
           596
           38)
@@ -1064,7 +1059,6 @@ object frmEditTensors: TfrmEditTensors
         Align = alBottom
         BevelOuter = bvNone
         TabOrder = 1
-        ExplicitTop = 287
         DesignSize = (
           596
           38)
@@ -1386,7 +1380,6 @@ object frmEditTensors: TfrmEditTensors
         Align = alBottom
         BevelOuter = bvNone
         TabOrder = 1
-        ExplicitTop = 289
         DesignSize = (
           596
           36)
@@ -1427,6 +1420,7 @@ object frmEditTensors: TfrmEditTensors
           Width = 65
           Height = 21
           Anchors = [akTop, akRight]
+          ItemIndex = 0
           ParentShowHint = False
           ShowHint = True
           TabOrder = 5
@@ -1437,6 +1431,7 @@ object frmEditTensors: TfrmEditTensors
             'Even'
             'Mod3'
             'Mod4'
+            'Mod4-1'
             'Mod4+1'
             'Mod4+2'
             'Mod5'
@@ -1671,7 +1666,6 @@ object frmEditTensors: TfrmEditTensors
       item
         Width = 68
       end>
-    ExplicitTop = 391
   end
   object ProgressBar1: TProgressBar
     Left = 381
@@ -1681,7 +1675,6 @@ object frmEditTensors: TfrmEditTensors
     Anchors = [akRight, akBottom]
     TabOrder = 3
     Visible = False
-    ExplicitTop = 394
   end
   object PanBotSize: TPanel
     Left = 0
@@ -1691,7 +1684,6 @@ object frmEditTensors: TfrmEditTensors
     Align = alBottom
     BevelOuter = bvNone
     TabOrder = 4
-    ExplicitTop = 388
   end
   object ProgressBar2: TProgressBar
     Left = 275
@@ -1701,7 +1693,6 @@ object frmEditTensors: TfrmEditTensors
     Anchors = [akRight, akBottom]
     TabOrder = 5
     Visible = False
-    ExplicitTop = 394
   end
   object OpenDialog1: TOpenDialog
     Filter = 'GGUF (*.gguf)|*.gguf|All (*.*)|*.*'
@@ -1767,10 +1758,6 @@ object frmEditTensors: TfrmEditTensors
     object ActSettings: TAction
       Caption = 'Settings'
       OnExecute = ActSettingsExecute
-    end
-    object ActSplitMerge: TAction
-      Caption = 'Split / Merge'
-      OnExecute = ActSplitMergeExecute
     end
     object ActShowLogs: TAction
       Caption = 'Show Logs'
@@ -1899,10 +1886,6 @@ object frmEditTensors: TfrmEditTensors
       end
       object mnuSep4: TMenuItem
         Caption = '-'
-      end
-      object mnuSplitMerge: TMenuItem
-        Action = ActSplitMerge
-        AutoHotkeys = maManual
       end
     end
     object mnuHelpDoc: TMenuItem

@@ -213,53 +213,6 @@ begin
 end;
 
 
-function FP32ToFP16o(const F: Single): TUInt16;
-var
-  U, Sign, Exp, Mant: Cardinal;
-begin
-  Move(F, U, SizeOf(U));
-  Sign := (U shr 16) and $8000;
-  Exp := (U shr 23) and $FF;
-  Mant := U and $7FFFFF;
-
-  if Exp = $FF then
-  begin
-    if Mant <> 0 then
-      // Result := Sign or $7C00 or (Mant shr 13) // NaN
-      Result := Sign or $7C00 or $0200 or ((Mant shr 13) and $01FF)
-    else
-      Result := Sign or $7C00; // Inf
-  end
-  else if Exp = 0 then
-      Exit(Sign) // Zéro parfait
-  else
-  begin
-    if Exp < 113 then // 127 - 14 : Plage des Subnormaux (Crucial pour l'IA)
-    begin
-      if Exp < 95 then         // |F| < 2^-32 : sous-flux FP16 -> +/-0.
-        Exit(Sign);            // (evite SHR/SHL > 31 : UB x64 + EOverflow si {$Q+})
-
-      Mant := Mant or $800000; // Ajout du bit implicite
-      // Arrondi propre pour sauver les échelles très faibles
-      Mant := Mant + (1 shl (125 - Exp));
-      Result := Sign or (Mant shr (126 - Exp));
-    end
-    else if Exp > 142 then // 127 + 15 : Débordement -> Inf
-      Result := Sign or $7C00
-    else // Normal
-    begin
-      Exp := Exp - 112;
-      Mant := Mant + $1000; // Arrondi (1 << 12)
-      if (Mant and $800000) <> 0 then // Si l'arrondi fait déborder la mantisse
-      begin
-        Mant := 0;
-        Inc(Exp);
-      end;
-      Result := Sign or (Exp shl 10) or (Mant shr 13);
-    end;
-  end;
-end;
-
 function FP16ToFP32(const H: TUInt16): Single; inline;
 var
   Sign, Exp, Mant, U: Integer;
@@ -309,15 +262,6 @@ begin
   if (U and $7FFFFFFF) > $7F800000 then   // NaN -> NaN quiet (| $40 = MSB de la mantisse BF16)
     Exit(TUInt16((U shr 16) or $0040));
   U := U + ($7FFF + ((U shr 16) and 1));  // roundTiesToEven
-  Result := TUInt16(U shr 16);
-end;
-
-function FP32ToBF16o(const F: Single): TUInt16; inline;
-var
-  U: TUInt32;
-begin
-  Move(F, U, SizeOf(U));
-  // BF16 tronque simplement les 16 bits de poids faible (pas de arrondi)
   Result := TUInt16(U shr 16);
 end;
 

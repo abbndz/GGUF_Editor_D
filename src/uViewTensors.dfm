@@ -398,8 +398,10 @@ object frmViewTensors: TfrmViewTensors
             'Valeurs FP32 des Tensors')
           Title.Visible = False
           OnUndoZoom = Chart1UndoZoom
+          BottomAxis.AxisValuesFormat = '0.0E+0'
           BottomAxis.Title.Caption = 'Index de l '#233'l'#233'ment'
           BottomAxis.Title.Visible = False
+          LeftAxis.AxisValuesFormat = '0.0E+0'
           LeftAxis.Title.Caption = 'Valeur'
           LeftAxis.Title.Visible = False
           Panning.InsideBounds = True
@@ -415,7 +417,14 @@ object frmViewTensors: TfrmViewTensors
           OnMouseUp = Chart1MouseUp
           OnMouseWheelDown = Chart1MouseWheelDown
           OnMouseWheelUp = Chart1MouseWheelUp
+          ExplicitLeft = 2
+          ExplicitTop = 73
           DefaultCanvas = 'TGDIPlusCanvas'
+          PrintMargins = (
+            15
+            22
+            15
+            22)
           ColorPaletteIndex = 13
         end
         object PanChart1Top: TPanel
@@ -708,8 +717,10 @@ object frmViewTensors: TfrmViewTensors
           Title.Text.Strings = (
             'Histogramme des valeurs')
           Title.Visible = False
+          BottomAxis.AxisValuesFormat = '0.0E+0'
           BottomAxis.Title.Caption = 'Intervalles de Valeurs'
           BottomAxis.Title.Visible = False
+          LeftAxis.AxisValuesFormat = '0.0E+0'
           LeftAxis.Title.Caption = 'Fr'#233'quence'
           LeftAxis.Title.Visible = False
           TopAxis.Visible = False

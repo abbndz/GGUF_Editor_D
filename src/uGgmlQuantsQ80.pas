@@ -25,6 +25,11 @@ procedure QuantQ8_0_Impl4(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PS
 procedure QuantQ8_0_Impl5(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil);
 
 procedure DequantQ8_1(const Data: PByte; Dest: PSingle; n_row: Int64);
+procedure QuantQ8_1_Ref(pSrc: PSingle; Dest: PByte; n_row: Int64);
+procedure QuantQ8_1_Impl1(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil; iQk: Integer = QP_PROF_IMPL1);
+procedure QuantQ8_1_Impl2(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil);
+procedure QuantQ8_1_Impl3(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil);
+
 
 // test :
 // a : Mean=0,000000 | RMS=0,000158 | MAE=0,000132
@@ -195,13 +200,96 @@ begin
   B := PBlockQ8_1(Data);
   for i := 0 to nb - 1 do
   begin
-    d := FP16ToFP32(B^.d);
+    d := BF16ToFP32(B^.d);
     for j := 0 to QK8_1 - 1 do
       Dest[j] := d * B^.qs[j];
     Inc(Dest, QK8_1);
     Inc(B);
   end;
 end;
+
+procedure QuantQ8_1_Ref(pSrc: PSingle; Dest: PByte; n_row: Int64);
+var
+  nb, i, j: Integer;
+  pBlock: PBlockQ8_1;
+  amax, D, id: Single;
+  Val: Integer;
+begin
+  nb := n_row div QK8_1;
+  pBlock := PBlockQ8_1(Dest);
+
+  for i := 0 to nb - 1 do
+  begin
+    amax := 0.0;
+    for j := 0 to QK8_1 - 1 do
+    begin
+      if Abs(pSrc[i * QK8_1 + j]) > amax then
+      begin
+        amax := Abs(pSrc[i * QK8_1 + j]);
+      end;
+    end;
+
+    D := amax / 127.0;
+    if D <> 0 then
+      id := 1.0 / D
+    else
+      id := 0.0;
+    pBlock^.D := FP32ToBF16(D);
+
+    for j := 0 to QK8_1 - 1 do
+    begin
+      Val := NearestInt(pSrc[i * QK8_1 + j] * id);
+      if Val > 127 then
+        Val := 127
+      else if Val < -128 then
+        Val := -128;
+      PShortInt(PByte(@pBlock^.qs[j]))^ := Val;
+    end;
+    Inc(pBlock);
+  end;
+end;
+
+procedure QuantQ8_1_Impl1(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil; iQk: Integer = QP_PROF_IMPL1);
+var
+  nb, ib, j: Integer;
+  D: Single;
+  pBlock: PBlockQ8_1;
+  weights: array [0 .. QK8_1 - 1] of Single;
+  L: array [0 .. QK8_1 - 1] of ShortInt;
+  cfgQK: PQuantPreset;
+begin
+  cfgQK := cfg.ggmlReg.GetPPreset(GGML_TYPE_Q8_1, iQk);
+  nb := n_row div QK8_1;
+  pBlock := PBlockQ8_1(Dest);
+
+  for ib := 0 to nb - 1 do
+  begin
+    FillWeights(pSrc, qWeights, @weights[0], QK8_1, cfgQK.RmseType);//   ,false, cfgQK.UseMAD
+
+    D := MakeQxQuants(QK8_1, 127, pSrc, @L[0], cfgQK.RmseType, @weights[0], cfgQK.Rdelta, cfgQK.nstep);
+    pBlock^.D := FP32ToBF16(D);
+
+    // Conversion [-127, 126] : MakeQxQuants stocke en [0, 253], on soustrait 127
+    for j := 0 to QK8_1 - 1 do
+      pBlock^.qs[j] := L[j] - 127;
+
+    Inc(pBlock);
+    Inc(pSrc, QK8_1);
+    if qWeights <> nil then
+      Inc(qWeights, QK8_1);
+  end;
+end;
+
+procedure QuantQ8_1_Impl2(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil);
+begin
+  QuantQ8_1_Impl1(pSrc, Dest, n_row, qWeights, QP_PROF_IMPL2);
+end;
+
+procedure QuantQ8_1_Impl3(pSrc: PSingle; Dest: PByte; n_row: Int64; qWeights: PSingle = nil);
+begin
+  QuantQ8_1_Impl1(pSrc, Dest, n_row, qWeights, QP_PROF_IMPL3);
+end;
+
 
 
 

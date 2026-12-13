@@ -7,8 +7,8 @@ uses
   uGGMLConstants, uGGMLTypes, uLog;
 
 const
-  APP_VERSION = '1.2';
-  APP_BUILD_DATE = '1.2.32.235 (20/11/2026)';
+  APP_VERSION = '1.3';
+  APP_BUILD_DATE = '1.3.32.239 (12/12/2026)';
 
 type
   // Structure Globale
@@ -25,7 +25,9 @@ type
     UseAutoSignature: Boolean;
     AutoSignatureTemplate: string;
 
-    VFP_Scale: Single;
+    UserFP_Scale: Single;    // User FP_Scale !  = 000081380208333
+    NVFP4ViewMode: Integer;   // 0 = I8 brut (default) ; 1 = NVFP4 (avec scales)
+
     edtSrc1, edtSrc2, edtSrc3, edtSrcS, edtOut, sLang: string;
     edtFilter1, edtFilter2, edtFilter3, edtFilterS, edtFilterO: string;
 
@@ -73,6 +75,19 @@ type
     IOReaderMode: Integer; // 0 = Auto (taille<=cap) | 1 = Mmap force | 2 = Stream force
     IOMapCapMb: Integer; // 0 = derive de la RAM (RAM/4) ; sinon plafond impose (Mo)
     IOChunkKb: Integer; // 0 = 4 Mo (brique du producteur FULL) ; Ko
+
+
+    // ===== NVFP4 / SafeTensors (uAppSetting onglet 'NVFP4 Safe') =====
+    NVFP4AttachOuterScales: Boolean;    // recherche les <weight>.scale au chargement GGUF/Safe
+    NVFP4WriteOuterScale:  Boolean;     // ecrit le .scale pour NVFP4  (comportement llama.cpp standard)
+                                        // False  → outer fondu dans UE4M3, pas de .scale
+    //NVFP4SkipBlockScale:   Boolean;   // ne pas ecrire *.weight.scale (fondu ds blocs)
+    //NVFP4ExactRepack:      Boolean;     // prefere le repack exact vue->natif (sans requant)
+    //NVFP4Denominator:      Single;      // = 448*6 par defaut (2688) ; modifiable
+    NVFP4ScaleSuffix:      string;      // '.scale'
+    NVFP4WeightSuffix:     string;      // '.weight'
+    NVFP4AmaxSuffix:       string;      // '_weight_amax'
+    NVFP4OuterDenSuffix:   string;      // '_weight_outer_scale_denominator'
 
     /// MRU des chemins de DLL (index 0 = le plus recent). Gere par cfgLoad/SaveSettings.
     GgmlDllHistory: TStringList;
@@ -128,12 +143,13 @@ procedure GgmlDllEnsureList(var L: TStringList);
 
 var
   cfg: TGlobalConfig;
+  GViewNVFP4: Boolean = False;   // miroir de cfg.NVFP4ViewMode = 1
 
 implementation
 
 uses
   uLangManager, uViewTensors, uEditTensors, uMappedNamesManager, uStrUtils,
-  uTensorsNamesMan, uTensorStreamReader, uFullDiffPipeline;
+  uTensorsNamesMan, uTensorStreamReader, uFullDiffPipeline, uFpScaleMeta;
 
 function GetTmpDir: string;
 var
@@ -279,7 +295,6 @@ begin
     Ini.WriteInteger('CfgBase', 'UseImpl', c.UseImpl);
     Ini.WriteInteger('CfgBase', 'RmseType', c.RmseType);
 
-
     Ini.WriteBool('CfgBase', 'LogToMemo', c.LogToMemo);
     Ini.WriteBool('CfgBase', 'LogToFile', c.LogToFile);
     Ini.WriteBool('CfgBase', 'LogThrottle', c.LogThrottle);
@@ -353,7 +368,8 @@ begin
     Ini.WriteBool('TensorView', 'bShowOutlierS', c.bShowOutlierS);
 
     WriteFloat(Ini,'TensorView', 'DiffAmplificationFactor', c.DiffAmplificationFactor);
-    WriteFloat(Ini,'CfgBase', 'VFP_Scale', c.VFP_Scale);
+    WriteFloat(Ini,'CfgBase', 'UserFP_Scale', c.UserFP_Scale);
+    Ini.WriteInteger('CfgBase', 'NVFP4ViewMode', c.NVFP4ViewMode);
 
     // Sauvegarde positions & tailles
     Ini.WriteInteger('FormPositions', 'EditTensors_Left', c.FrmEditTensors_Left);
@@ -379,6 +395,16 @@ begin
     Ini.WriteInteger('IO', 'ReaderMode', c.IOReaderMode);
     Ini.WriteInteger('IO', 'MmapCapMb', c.IOMapCapMb);
     Ini.WriteInteger('IO', 'ChunkKb', c.IOChunkKb);
+
+    Ini.WriteBool  ('NVFP4Safe','NVFP4AttachOuterScales', c.NVFP4AttachOuterScales);
+    Ini.WriteBool  ('NVFP4Safe','WriteOuterScale',  c.NVFP4WriteOuterScale);
+    //Ini.WriteBool  ('NVFP4Safe','SkipBlockScale',   c.NVFP4SkipBlockScale);
+    //Ini.WriteBool  ('NVFP4Safe','ExactRepack',      c.NVFP4ExactRepack);
+    //Ini.WriteFloat ('NVFP4Safe','Denominator',      c.NVFP4Denominator);
+    Ini.WriteString('NVFP4Safe','ScaleSuffix',      c.NVFP4ScaleSuffix);
+    Ini.WriteString('NVFP4Safe','WeightSuffix',     c.NVFP4WeightSuffix);
+    Ini.WriteString('NVFP4Safe','AmaxSuffix',       c.NVFP4AmaxSuffix);
+    Ini.WriteString('NVFP4Safe','OuterDenSuffix',   c.NVFP4OuterDenSuffix);
 
     // Historique DLL (simple liste de propositions pour le combo)
     GgmlDllEnsureList(c.GgmlDllHistory);
@@ -525,9 +551,12 @@ begin
     if (c.DiffAmplificationFactor > 64) or (c.DiffAmplificationFactor < 0.1) then
       c.DiffAmplificationFactor := 1.0;
 
-    c.VFP_Scale := ReadFloat(Ini,'CfgBase', 'VFP_Scale', 0.000081380208333);
-    if (c.VFP_Scale > 64000) or (c.VFP_Scale = 0.0) then
-      c.VFP_Scale := 0.000081380208333;
+    c.UserFP_Scale := ReadFloat(Ini,'CfgBase', 'UserFP_Scale', 1.0); // 0.000081380208333
+    if (c.UserFP_Scale > 64000) or (c.UserFP_Scale = 0.0) then
+      c.UserFP_Scale := 0.000081380208333;
+
+     c.NVFP4ViewMode := Ini.ReadInteger('CfgBase', 'NVFP4ViewMode', 1);
+     GViewNVFP4 := (c.NVFP4ViewMode = 1);
 
     // Restauration positions & tailles (valeurs par défaut si INI manquant)
     c.FrmEditTensors_Left := Ini.ReadInteger('FormPositions', 'EditTensors_Left', 150);
@@ -557,6 +586,24 @@ begin
     SetReaderMode(ReaderModeFromInt(c.IOReaderMode), c.IOMapCapMb);
     if cfg.IOChunkKb > 0 then GFullChunkBytes := cfg.IOChunkKb shl 10 { Ko } else GFullChunkBytes := 4 shl 20 { Mo } ;
 
+    c.NVFP4AttachOuterScales := Ini.ReadBool('NVFP4Safe','NVFP4AttachOuterScales', True);
+    c.NVFP4WriteOuterScale  := Ini.ReadBool('NVFP4Safe','WriteOuterScale',  True);
+    //c.NVFP4SkipBlockScale   := Ini.ReadBool('NVFP4Safe','SkipBlockScale',   True);
+    //c.NVFP4ExactRepack      := Ini.ReadBool('NVFP4Safe','ExactRepack',      True);
+    //c.NVFP4Denominator      := Ini.ReadFloat('NVFP4Safe','Denominator', CNVFP4_GLOBAL_DEN ); //  2688.0
+    //if c.NVFP4Denominator <= 0 then c.NVFP4Denominator := CNVFP4_GLOBAL_DEN; //  2688.0
+    c.NVFP4ScaleSuffix    := Ini.ReadString('NVFP4Safe','ScaleSuffix',    '.scale');
+    c.NVFP4WeightSuffix   := Ini.ReadString('NVFP4Safe','WeightSuffix',   '.weight');
+    c.NVFP4AmaxSuffix     := Ini.ReadString('NVFP4Safe','AmaxSuffix',     '_weight_amax');
+    c.NVFP4OuterDenSuffix := Ini.ReadString('NVFP4Safe','OuterDenSuffix', '_weight_outer_scale_denominator');
+
+    // applique les suffixes configurables aux variables globales de uFpScaleMeta
+    uFpScaleMeta.SCALE_SUFFIX     := c.NVFP4ScaleSuffix;
+    uFpScaleMeta.WEIGHT_SUFFIX    := c.NVFP4WeightSuffix;
+    uFpScaleMeta.AMAX_SUFFIX      := c.NVFP4AmaxSuffix;
+    uFpScaleMeta.OUTERDEN_SUFFIX  := c.NVFP4OuterDenSuffix;
+
+
     GgmlDllEnsureList(c.GgmlDllHistory);
     c.GgmlDllHistory.Clear;
     for i := 0 to CGgmlDllHistoryMax - 1 do
@@ -579,14 +626,15 @@ begin
 end;
 
 
+{ ---------------- historique des chemins de DLL (combo uAppSetting) ---------- }
 
 procedure GgmlDllEnsureList(var L: TStringList);
 begin
   if L = nil then
   begin
     L := TStringList.Create;
-    L.CaseSensitive := False;
-    L.Sorted := False;       // l'ordre = l'ordre d'anciennete
+    L.CaseSensitive := False;      // les chemins Windows ne le sont pas
+    L.Sorted := False;             // l'ordre = l'ordre d'anciennete
   end;
 end;
 

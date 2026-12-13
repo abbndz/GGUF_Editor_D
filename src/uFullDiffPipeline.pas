@@ -37,7 +37,9 @@ interface
 
 uses
   System.SysUtils, System.SyncObjs, System.Threading, System.Classes,
-  uGGUFModel, uGGMLTypes, uDiffStats,uLog, uMath;
+  uGGUFModel,uGGMLConstants, uGGMLTypes, uDiffStats,uLog, uMath;
+
+{$POINTERMATH ON}
 
 type
   // ------------------------------------------------------------------
@@ -45,8 +47,16 @@ type
   // ------------------------------------------------------------------
   TFullSpec = record
     TypeOrg, TypeTgt: Integer;   // type reellement lu / type simule cible
+    RawType: Integer;   // dtype brut des octets payload : I8 / F8_E4M3, etc.
     SrcE, SrcBy: Int64;          // QK et octets du bloc SOURCE
     DstE, DstBy: Int64;          // QK et octets du bloc DESTINATION (si sim)
+
+    STScalesBlkFileName: string;
+    STScalesBlkBaseOffs: Int64;
+    ElemsPerExp: Int64;
+    OuterScalesValues: TArrayOfSingle;
+    FMemData: TBytes;
+
     PPC: Int64;                  // LCM(SrcE,DstE) : bloc commun minimal
     DoSim: Boolean;              // True = Quant + ReDequant (simulation IsConverted)
     UseDLL: Boolean;             // route par ggml-base.dll si dispo
@@ -59,8 +69,6 @@ type
     /// True si la spec est exploitable par le moteur
     function Valid: Boolean;
   end;
-
-  TArrofSingle = array of Single;
 
 
   // ------------------------------------------------------------------
@@ -129,8 +137,8 @@ implementation
 
 uses
   Winapi.Windows,      // CreateFile / ReadFile / SetFilePointerEx / GetFileSizeEx
-  uGGMLConstants,      // GGML_TYPE_NVFP4
-  uGgmlQuants;         // Dequant / Quant
+  uGgmlQuants, uGgmlQuantsNVFP4, uGgmlQuantsMXFP4, uGgmlQuantsFP8_E4M3, // Dequant / Quant
+  uFpScaleMeta;
 
 
 { ============================================================================
@@ -139,8 +147,11 @@ uses
 
 function TFullSpec.Valid: Boolean;
 begin
-  Result := (Path <> '') and (SrcE > 0) and (SrcBy > 0) and (PPC > 0) and
-            (TotElems > 0) and ((not DoSim) or (DstE > 0) or (DstBy <= 0));
+  Result :=
+    ((Path <> '') or (Length(FMemData) > 0)) and
+    (SrcE > 0) and (SrcBy > 0) and (PPC > 0) and (TotElems > 0) and
+    ((not DoSim) or (DstE > 0) or (DstBy <= 0)) and
+    ((not GGML_IsSTType(TypeOrg)) or (STScalesBlkFileName <> ''));
 end;
 
 procedure TFullSeriesAgg.Init(MaxBars: Integer);
@@ -180,12 +191,12 @@ end;
 { ============================================================================
   MakeFullSpec
 ============================================================================ }
-
 function MakeFullSpec(T: TGGUFTensorInfo; AScale: Single = 1.0): TFullSpec;
 begin
-  // PAS de FillChar : le record contient des champs ger string/dyn array.
+  // PAS de FillChar (champs ger string/dyn array) : on initialise TOUS les champs.
   Result.TypeOrg := 0;
   Result.TypeTgt := 0;
+  Result.RawType := 0;
   Result.SrcE := 0;
   Result.SrcBy := 0;
   Result.DstE := 1;
@@ -195,69 +206,73 @@ begin
   Result.UseDLL := False;
   Result.UseImpl := 0;
   Result.RmseType := 0;
-  Result.ApplyScale := AScale <> 1.0;
+  Result.ApplyScale := False;
   Result.OutScale := 1.0;
   Result.Base := 0;
   Result.Path := '';
+  Result.STScalesBlkFileName := '';
+  Result.STScalesBlkBaseOffs := 0;
+  Result.OuterScalesValues := nil;
+  Result.FMemData := nil;
+  Result.ElemsPerExp := 0;
   Result.TotElems := 0;
-  if T = nil then Exit;
+  if T = nil then
+    Exit;
 
-  Result.TypeOrg := Integer(T.TensorTypeOrg);
-  Result.DoSim   := T.IsConverted;
+  Result.Base := T.TensorDataFilePos + T.SourceOffset;
+  Result.Path := T.SourceFile;
+
+  Result.TypeOrg := T.TensorTypeOrg;
+  if T.TensorTypeST >= 0 then
+    Result.RawType := T.TensorTypeST
+  else
+    Result.RawType := Result.TypeOrg;
+
+  Result.DoSim := T.IsConverted;
   if Result.DoSim then
     Result.TypeTgt := Integer(T.TensorType)
   else
     Result.TypeTgt := Result.TypeOrg;
-  Result.UseImpl  := T.UseImpl;
+  Result.UseImpl := T.UseImpl;
   Result.RmseType := T.RmseType;
-  Result.UseDLL   := (Result.UseImpl = 0) or (Result.UseImpl = 2);
+  Result.UseDLL := (Result.UseImpl = 0) or (Result.UseImpl = 2);
 
-  if GGML_TypeIsQuant(Result.TypeOrg) then
-  begin
-    Result.SrcE := GGML_BlockElems(Result.TypeOrg);
-    Result.SrcBy := GGML_BlockBytes(Result.TypeOrg);
-  end
-  else
-  begin
-    Result.SrcE := 1;                       // scalaire : pas d'aliasing de bloc
-    Result.SrcBy := GGML_BlockBytes(Result.TypeOrg);
-  end;
+  if not GGML_ComputeSimBlocks(Result.TypeOrg, Result.TypeTgt, Result.DoSim, Result.SrcE, Result.SrcBy, Result.DstE, Result.DstBy, Result.PPC) then
+    exit;
 
-  if Result.DoSim then
-  begin
-    if GGML_TypeIsQuant(Result.TypeTgt) then
-    begin
-      Result.DstE := GGML_BlockElems(Result.TypeTgt);
-      Result.DstBy := GGML_BlockBytes(Result.TypeTgt);
-    end
-    else
-    begin
-      Result.DstE := 1;
-      Result.DstBy := GGML_BlockBytes(Result.TypeTgt);
-    end;
-  end
-  else
-  begin
-    Result.DstE := 1;
-    Result.DstBy := 0;
-  end;
-
-  if (Result.SrcE <= 0) or (Result.DstE <= 0) or (Result.SrcBy <= 0) then Exit;
-
-  Result.PPC := Lcm64(Result.SrcE, Result.DstE);
-  if Result.PPC <= 0 then Exit;
-
-  Result.ApplyScale := (Result.TypeTgt = GGML_TYPE_NVFP4) and (AScale <> 1.0);
+  // echelle utilisateur : NVFP4 (natif ou vue) + FP8block
+  Result.ApplyScale := (Result.TypeTgt = GGML_TYPE_NVFP4) or (Result.TypeOrg = GGML_TYPE_NVFP4_ST) or (Result.TypeOrg = GGML_TYPE_MXFP8_ST);
   Result.OutScale := AScale;
+
   Result.TotElems := T.TotElems;
-  Result.Base := T.TensorDataFilePos + T.SourceOffset;
-  Result.Path := T.SourceFile;
+  Result.STScalesBlkFileName := T.STScalesBlkFileName;
+  Result.STScalesBlkBaseOffs := T.STScalesBlkBaseOffs;
+  Result.ElemsPerExp := 0;
+
+  // outer par expert (EOuterScaleVals) : NVFP4 (natif ou vue)
+  if Length(T.OuterScalesValues) > 0 then
+  begin
+    Result.OuterScalesValues := T.OuterScalesValues; // partage refcount
+    Result.ElemsPerExp := T.TotElems div Length(T.OuterScalesValues);
+    if (Result.ElemsPerExp <= 0) then
+    begin
+      Result.OuterScalesValues := nil;
+    end;
+  end;
+
   if T.IsTransposed and (T.TransposFile <> '') and FileExists(T.TransposFile) then
   begin
     Result.Path := T.TransposFile;
-    Result.Base := 0;                       // dump transpose = fichier brut
+    Result.Base := 0;
+  end;
+  if T.IsMemData and (Length(T.FMemData) > 0) then
+  begin
+    Result.FMemData := T.FMemData;
+    Result.Path := '';
+    Result.Base := 0;
   end;
 end;
+
 
 { ============================================================================
   TFullChunk : une brique de la file (octets bruts + resultat local)
@@ -269,8 +284,10 @@ type
     Seq: Integer;           // numero de brique (ordre croissant de production)
     IdxStart: Int64;        // index du 1er element de la brique
     NElem: Int64;           // elements valides de la brique
-    Raw1: TBytes;           // octets bruts T1
-    Raw2: TBytes;           // octets bruts T2 (mode diff)
+    Raw1: TBytes;     // octets bruts T1
+    Raw2: TBytes;     // octets bruts T2 (mode diff)
+    RawS1: TBytes;     // scales E4M3 T1
+    RawS2: TBytes;    // scales E4M3 T2
   end;
 
   { ------------------------------------------------------------------
@@ -337,7 +354,7 @@ type
     destructor Destroy; override;
     procedure Cancel;
     //function Execute: TFullDiffResult;
-    procedure DoDequant(C: TFullChunk; n: Int64; out f1, f2: TArrofSingle);
+    procedure DoDequant(C: TFullChunk; n: Int64; out f1, f2: TArrayOfSingle) ;inline;
   end;
 
 constructor TFullQueue.Create;
@@ -537,10 +554,20 @@ begin
   FWorkerAgg.Enter;
   try
     Inc(FDone, NElem);
-    if not Assigned(FProgress) or (FTotal <= 0) then Exit;
-    pct := Round(FDone * 100.0 / FTotal);
-    if pct > 100 then pct := 100;
-    if pct <> FLastPct then
+    if not Assigned(FProgress) or (FTotal <= 0) then
+      Exit;
+
+    // Évite d'annoncer 100% trop tôt.
+    // On peut soit forcer le dernier callback, soit calculer pct en floor.
+    if FDone >= FTotal then
+      pct := 100
+    else
+      pct := Trunc(FDone * 100.0 / FTotal);
+
+    if pct > 99 then
+      pct := 99;
+
+    if (pct <> FLastPct) or (FDone >= FTotal) then
     begin
       FLastPct := pct;
       FProgress(FDone, FTotal, pct);
@@ -549,6 +576,7 @@ begin
     FWorkerAgg.Leave;
   end;
 end;
+
 
 // Lecture sequentielle robuste : relit si ReadFile renvoie partiel.
 function TFullDiffEngine.ReadBlockSeq(h: THandle; off: Int64; buf: PByte;
@@ -579,15 +607,17 @@ end;
 procedure TFullDiffEngine.Producer;
 var
   ns, i: Integer;
-  h: array[0..1] of THandle;
-  fs: array[0..1] of Int64;
+  h, hs: array[0..1] of THandle;
+  fs, fss: array[0..1] of Int64;
   pos, want, n: Int64;
+  sc, sOff, STBlock: Int64;
   C: TFullChunk;
   sp: TFullSpec;
-  off, avail, availE,availT, rb: Int64;
-  lim: Integer; limOff, limAvail, limTot: Int64;
+  off, avail, availE, availT, rb: Int64;
+  lim: Integer;
+  limOff, limAvail, limTot: Int64;
   okAll: Boolean;
-  sErr : string;
+  sErr: string;
 begin
   ns := Length(FP.Specs);
   if (ns < 1) or (ns > 2) then
@@ -601,20 +631,42 @@ begin
 
   h[0] := 0;
   h[1] := 0;
+  hs[0] := 0;
+  hs[1] := 0;
   fs[0] := 0;
   fs[1] := 0;
+  fss[0] := 0;
+  fss[1] := 0;
+
   for i := 0 to ns - 1 do
   begin
-    h[i] := CreateFile(PChar(FP.Specs[i].Path), GENERIC_READ, FILE_SHARE_READ, nil,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL or FILE_FLAG_SEQUENTIAL_SCAN, 0);
-    if h[i] = INVALID_HANDLE_VALUE then
-      h[i] := 0;
-    if h[i] <> 0 then
-      GetFileSizeEx(h[i], fs[i]);
+    h[i] := 0;
+    hs[i] := 0;
+    fs[i] := 0;
+    fss[i] := 0;
+    if Length(FP.Specs[i].FMemData) > 0 then
+      fs[i] := Length(FP.Specs[i].FMemData)          // << taille = buffer memoire
+    else if FP.Specs[i].Path <> '' then
+    begin
+      h[i] := CreateFile(PChar(FP.Specs[i].Path), GENERIC_READ, FILE_SHARE_READ, nil,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL or FILE_FLAG_SEQUENTIAL_SCAN, 0);
+      if h[i] <> INVALID_HANDLE_VALUE then
+        GetFileSizeEx(h[i], fs[i])
+      else
+        h[i] := 0;
+    end;
+
+    // echelle de BLOC si vue FP4/FP8 (NVFP4 | MXFP4 | FP8block)
+    if (GGML_IsSTType(FP.Specs[i].TypeOrg) and (FP.Specs[i].STScalesBlkFileName <> '')) then
+    begin
+      hs[i] := CreateFile(PChar(FP.Specs[i].STScalesBlkFileName), GENERIC_READ, FILE_SHARE_READ, nil,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL or FILE_FLAG_SEQUENTIAL_SCAN, 0);
+      if hs[i] <> INVALID_HANDLE_VALUE then GetFileSizeEx(hs[i], fss[i]) else hs[i] := 0;
+    end;
   end;
 
   try
-    if (h[0] = 0) or ((ns = 2) and (h[1] = 0)) then
+    if ((h[0] = 0) and (Length(FP.Specs[0].FMemData) = 0)) or ((ns = 2) and (h[1] = 0)and (Length(FP.Specs[1].FMemData) = 0)) then
     begin
       sErr := 'TFullDiffEngine.Producer : ouverture impossible ' + SysErrorMessage(GetLastError);
       LogE(sErr);
@@ -677,13 +729,31 @@ begin
         off := sp.Base + (pos div sp.SrcE) * sp.SrcBy;
         if i = 0 then
         begin
-          if Int64(Length(C.Raw1)) < rb then okAll := False
-          else if not ReadBlockSeq(h[i], off, @C.Raw1[0], rb) then okAll := False;
+          if Int64(Length(C.Raw1)) < rb then
+            okAll := False
+          else if Length(sp.FMemData) > 0 then          // branch mem
+          begin
+            if (off < 0) or (off + rb > Length(sp.FMemData)) then
+              okAll := False
+            else
+              Move(sp.FMemData[off], C.Raw1[0], rb);
+          end
+          else if not ReadBlockSeq(h[i], off, @C.Raw1[0], rb) then
+            okAll := False;
         end
         else
         begin
-          if Int64(Length(C.Raw2)) < rb then okAll := False
-          else if not ReadBlockSeq(h[i], off, @C.Raw2[0], rb) then okAll := False;
+          if Int64(Length(C.Raw2)) < rb then
+            okAll := False
+          else if Length(sp.FMemData) > 0 then          // branch mem
+          begin
+            if (off < 0) or (off + rb > Length(sp.FMemData)) then
+              okAll := False
+            else
+              Move(sp.FMemData[off], C.Raw2[0], rb);
+          end
+          else if not ReadBlockSeq(h[i], off, @C.Raw2[0], rb) then
+            okAll := False;
         end;
       end;
 
@@ -694,6 +764,28 @@ begin
         Break;
       end;
 
+      // lecture scale FP4 : POUR CHAQUE spec, pas seulement la derniere
+      if okAll then
+        for i := 0 to ns - 1 do
+        begin
+          sp := FP.Specs[i];
+          if not GGML_IsSTType(sp.TypeOrg) then
+            Continue;
+          STBlock := GGML_BlockElems(sp.TypeOrg);
+          // GGML_BlockElems(Result.TypeOrg);
+          // GGML_BlockBytes(Result.TypeOrg);
+          sc := n div STBlock;
+          sOff := sp.STScalesBlkBaseOffs + (pos div STBlock);
+          if (sc <= 0) or (hs[i] = 0) then
+          begin LogW('RunFullDiffParallel: scale indisponible spec #%d elem %d', [i, pos]); okAll := False; Break; end
+          else if (sOff < 0) or (sOff + sc > fss[i]) then
+          begin LogW('RunFullDiffParallel: scale hors fichier spec #%d', [i]); okAll := False; Break; end
+          else if i = 0 then
+            okAll := (Int64(Length(C.RawS1)) >= sc) and ReadBlockSeq(hs[i], sOff, @C.RawS1[0], sc)
+          else
+            okAll := (Int64(Length(C.RawS2)) >= sc) and ReadBlockSeq(hs[i], sOff, @C.RawS2[0], sc);
+        end;
+
       C.IdxStart := pos;
       C.NElem := n;
       C.Seq := InterlockedIncrement(FSeqCounter) - 1;
@@ -702,8 +794,14 @@ begin
       Inc(pos, n);
     end;
   finally
-    if h[0] <> 0 then CloseHandle(h[0]);
-    if h[1] <> 0 then CloseHandle(h[1]);
+    if h[0] <> 0 then
+      CloseHandle(h[0]);
+    if h[1] <> 0 then
+      CloseHandle(h[1]);
+    if hs[0] <> 0 then
+      CloseHandle(hs[0]);
+    if hs[1] <> 0 then
+      CloseHandle(hs[1]);
     FQ.Stop; // reveille les workers : fin normale ou annulee
   end;
 end;
@@ -714,7 +812,7 @@ var
   C: TFullChunk;
   ns, i, s, series: Integer;
   n: Int64;
-  f1, f2: TArrOfSingle;
+  f1, f2: TArrayOfSingle;
   a: TDiffAcc;
   v: Single;
   bi: Integer;
@@ -723,13 +821,15 @@ begin
   WA := TWorkerAgg.Create;
   SetLength(WA.S, ns);
   for s := 0 to ns - 1 do
-    if FP.MakeBins then WA.S[s].Init(FP.MaxBars);
+    if FP.MakeBins then
+      WA.S[s].Init(FP.MaxBars);
 
   try
     while True do
     begin
       C := FQ.TakeReady;
-      if C = nil then Break;
+      if C = nil then
+        Break;
       try
         if not Cancelled then
         begin
@@ -743,23 +843,31 @@ begin
               begin
                 for i := 0 to n - 1 do
                 begin
-                  if series = 0 then v := f1[i] else v := f2[i];
-                  if IsNaN(v) then Inc(WA.S[series].NNan)
-                  else if IsInfinite(v) then Inc(WA.S[series].NInf)
+                  if series = 0 then
+                    v := f1[i]
+                  else
+                    v := f2[i];
+                  if IsNaN(v) then
+                    Inc(WA.S[series].NNan)
+                  else if IsInfinite(v) then
+                    Inc(WA.S[series].NInf)
                   else
                   begin
-                    if v < WA.S[series].MinV then WA.S[series].MinV := v;
-                    if v > WA.S[series].MaxV then WA.S[series].MaxV := v;
+                    if v < WA.S[series].MinV then
+                      WA.S[series].MinV := v;
+                    if v > WA.S[series].MaxV then
+                      WA.S[series].MaxV := v;
                     bi := Trunc((v - FP.WinMin) / FP.BinW);
                     if bi < 0 then
                     begin
-                      bi := 0 ;
+                      bi := 0;
                     end
                     else if bi >= FP.MaxBars then
                     begin
                       bi := FP.MaxBars - 1;
                     end;
-                    if bi >= 0 then Inc(WA.S[series].Counts[bi]);
+                    if bi >= 0 then
+                      Inc(WA.S[series].Counts[bi]);
                   end;
                 end;
               end;
@@ -787,68 +895,110 @@ begin
     end;
   finally
     FWorkerAgg.Enter;
-    try FWorkerResults.Add(WA) finally FWorkerAgg.Leave; end;
+    try
+      FWorkerResults.Add(WA)
+    finally
+      FWorkerAgg.Leave;
+    end;
   end;
 end;
+
+
+
 
 // Dequant + (sim) + scale pour une brique ; f1/f2 dimensionnes a n.
 // Les buffers q1/q2 sont thread-local statiques (recycles a chaque brique).
-procedure TFullDiffEngine.DoDequant(C: TFullChunk; n: Int64;
-  out f1, f2: TArrofSingle);
+procedure TFullDiffEngine.DoDequant(C: TFullChunk; n: Int64; out f1, f2: TArrayOfSingle);
 var
-  s0, s1: TFullSpec;
+  s1, s2: TFullSpec;
   ns, i: Integer;
-  sc: Single;
   q1, q2: TBytes;
+  function BytesPtr(const B: TBytes): PByte; inline;
+  begin
+    if Length(B) > 0 then
+      Result := @B[0]
+    else
+      Result := nil;
+  end;
 begin
   ns := Length(FP.Specs);
-  s0 := FP.Specs[0];
-  if ns = 2 then s1 := FP.Specs[1] else s1 := s0;
+
+  if n <= 0 then
+  begin
+    SetLength(f1, 0);
+    SetLength(f2, 0);
+    Exit;
+  end;
+
+  if (ns < 1) or (ns > 2) then
+    raise Exception.Create('TFullDiffEngine.DoDequant: 1 ou 2 specs attendues');
 
   SetLength(f1, n);
   SetLength(f2, n);
-  if s0.DoSim then
-    SetLength(q1, ((n div Max(1, s0.DstE)) + 1) * Max(1, s0.DstBy))
+
+  // ---------------------------------------------------------------
+  // T1
+  // ---------------------------------------------------------------
+  s1 := FP.Specs[0];
+
+  if s1.DoSim then
+    SetLength(q1, ((n div Max(1, s1.DstE)) + 1) * Max(1, s1.DstBy))
   else
     SetLength(q1, 1);
+
+  DequantViewBlock(s1.TypeOrg, s1.RawType, BytesPtr(C.Raw1), BytesPtr(C.RawS1), Length(C.RawS1), @f1[0], Integer(n), s1.UseDLL);
+
   if s1.DoSim then
-    SetLength(q2, ((n div Max(1, s1.DstE)) + 1) * Max(1, s1.DstBy))
+  begin
+    Quant(@f1[0], @q1[0], Integer(n), s1.TypeTgt, s1.UseImpl, s1.RmseType);
+    Dequant(@q1[0], @f1[0], Integer(n), s1.TypeTgt, s1.UseDLL);
+  end;
+
+  if s1.ApplyScale and (s1.OutScale <> 1.0) then
+    for i := 0 to n - 1 do
+      f1[i] := f1[i] * s1.OutScale;
+
+  if (Length(s1.OuterScalesValues) > 0) and (s1.ElemsPerExp > 0) then
+    ApplyExpertScaleArr(@f1[0], n, C.IdxStart, s1.OuterScalesValues, s1.ElemsPerExp, False);
+
+  // ---------------------------------------------------------------
+  // Cas mono-tenseur :
+  // f2 n'existe pas réellement. On duplique f1.
+  // NE PAS utiliser C.Raw2 / C.RawS2 ici.
+  // ---------------------------------------------------------------
+  if ns = 1 then
+  begin
+    Move(f1[0], f2[0], n * SizeOf(Single));
+    Exit;
+  end;
+
+  // ---------------------------------------------------------------
+  // T2 : seulement si deux specs
+  // ---------------------------------------------------------------
+  s2 := FP.Specs[1];
+
+  if s2.DoSim then
+    SetLength(q2, ((n div Max(1, s2.DstE)) + 1) * Max(1, s2.DstBy))
   else
     SetLength(q2, 1);
 
-  // T1
-  Dequant(@C.Raw1[0], @f1[0], Integer(n), s0.TypeOrg, s0.UseDLL);
-  if s0.DoSim then
+  DequantViewBlock(s2.TypeOrg, s2.RawType, BytesPtr(C.Raw2), BytesPtr(C.RawS2), Length(C.RawS2), @f2[0], Integer(n), s2.UseDLL);
+
+  if s2.DoSim then
   begin
-    Quant(@f1[0], @q1[0], Integer(n), s0.TypeTgt, s0.UseImpl, s0.RmseType);
-    Dequant(@q1[0], @f1[0], Integer(n), s0.TypeTgt, s0.UseDLL);
-  end;
-  if s0.ApplyScale and (s0.OutScale <> 1.0) then
-  begin
-    sc := s0.OutScale;
-    for i := 0 to n - 1 do
-      f1[i] := f1[i] * sc;
+    Quant(@f2[0], @q2[0], Integer(n), s2.TypeTgt, s2.UseImpl, s2.RmseType);
+    Dequant(@q2[0], @f2[0], Integer(n), s2.TypeTgt, s2.UseDLL);
   end;
 
-  // T2 (diff)
-  if ns = 2 then
-  begin
-    Dequant(@C.Raw2[0], @f2[0], Integer(n), s1.TypeOrg, s1.UseDLL);
-    if s1.DoSim then
-    begin
-      Quant(@f2[0], @q2[0], Integer(n), s1.TypeTgt, s1.UseImpl, s1.RmseType);
-      Dequant(@q2[0], @f2[0], Integer(n), s1.TypeTgt, s1.UseDLL);
-    end;
-    if s1.ApplyScale and (s1.OutScale <> 1.0) then
-    begin
-      sc := s1.OutScale;
-      for i := 0 to n - 1 do
-        f2[i] := f2[i] * sc;
-    end;
-  end
-  else
-    Move(f1[0], f2[0], n * SizeOf(Single));
+  if s2.ApplyScale and (s2.OutScale <> 1.0) then
+    for i := 0 to n - 1 do
+      f2[i] := f2[i] * s2.OutScale;
+
+  if (Length(s2.OuterScalesValues) > 0) and (s2.ElemsPerExp > 0) then
+    ApplyExpertScaleArr(@f2[0], n, C.IdxStart, s2.OuterScalesValues, s2.ElemsPerExp, False);
 end;
+
+
 
 { ============================================================================
   Point d'entree public
@@ -862,7 +1012,7 @@ var
   i, W, k: Integer;
   gppc: Int64;
   maxBPE: Double;
-  m0, m1: Int64;
+  m0, m1, stBlkEle1, stBlkEle2: Int64;
   alignedStart: Int64;
   ws: array of ITask;
   prod: ITask;
@@ -918,6 +1068,18 @@ begin
         m1 := (E.FChunkElems div P.Specs[1].SrcE) * P.Specs[1].SrcBy;
         SetLength(C.Raw2, m1);
       end;
+
+      stBlkEle1 := GGML_BlockElems(P.Specs[0].TypeOrg);
+      if (Length(P.Specs) = 2)  then
+         stBlkEle2 := GGML_BlockElems(P.Specs[1].TypeOrg);
+
+
+      if (GGML_IsSTType(P.Specs[0].TypeOrg) ) and (stBlkEle1 > 0) then
+        SetLength(C.RawS1, (E.FChunkElems + stBlkEle1 - 1) div stBlkEle1);
+
+      if (Length(P.Specs) = 2) and (GGML_IsSTType(P.Specs[1].TypeOrg)) and (stBlkEle2 > 0) then
+        SetLength(C.RawS2, (E.FChunkElems + stBlkEle2 - 1) div stBlkEle2);
+
       E.FQ.PushFree(C);             // methode publique (pas E.FQ.FFree)
     end;
 

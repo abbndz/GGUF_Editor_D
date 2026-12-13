@@ -10,7 +10,6 @@ uses
   uEditStringDlg in 'uEditStringDlg.pas' {frmEditStringDlg},
   uEditArrayDlg in 'uEditArrayDlg.pas' {frmEditArrayDlg},
   uAppSetting in 'uAppSetting.pas' {frmSettings},
-  uSplitMerge in 'uSplitMerge.pas' {frmSplitMerge},
   uFrmAbout in 'uFrmAbout.pas' {FrmAbout},
   uMappedNamesManager in 'uMappedNamesManager.pas' {FrmMappedNamesManager},
   uEditKVsGGUFNewKey in 'uEditKVsGGUFNewKey.pas' {frmEditNewKV},
@@ -70,17 +69,15 @@ uses
   uGgmlQuantsTQ2 in 'uGgmlQuantsTQ2.pas',
   uTensorStreamReader in 'uTensorStreamReader.pas',
   uGgmlQuantsFP8_E4M3 in 'uGgmlQuantsFP8_E4M3.pas',
-  uFullDiffPipeline in 'uFullDiffPipeline.pas';
+  uFullDiffPipeline in 'uFullDiffPipeline.pas',
+  uFpScaleMeta in 'uFpScaleMeta.pas';
 
 {$R *.res}
 
 begin
   cfgLoadSettings(cfg);
-
   Application.Initialize;
-
   Application.MainFormOnTaskbar := True;
-
   Application.CreateForm(TfrmEditTensors, frmEditTensors);
   Application.CreateForm(TfrmViewTensors, frmViewTensors);
   Application.CreateForm(TfrmEditNewKV, frmEditNewKV);
@@ -88,12 +85,10 @@ begin
   Application.CreateForm(TfrmEditArrayDlg, frmEditArrayDlg);
   Application.CreateForm(TfrmEditKVsGGUF, frmEditKVsGGUF);
   Application.CreateForm(TfrmSettings, frmSettings);
-  Application.CreateForm(TfrmSplitMerge, frmSplitMerge);
   Application.CreateForm(TFrmAbout, FrmAbout);
   Application.CreateForm(TfrmEditKVFileTypeDlg, frmEditKVFileTypeDlg);
   Application.CreateForm(TFrmMappedNamesManager, FrmMappedNamesManager);
   Application.CreateForm(TfrmLogs, frmLogs);
-
   //ReportMemoryLeaksOnShutdown := True  ;
 
   Application.Run;
